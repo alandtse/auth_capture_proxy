@@ -2,7 +2,6 @@
 
 import base64
 import json
-import re
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -10,8 +9,9 @@ import pytest
 from aiohttp import web
 from yarl import URL
 
-from authcaptureproxy.examples.amazon_waf import AmazonWAFInterceptor
+from authcaptureproxy.examples.amazon_waf import AmazonWAFInterceptor, _ap_challenge_shim
 from authcaptureproxy.interceptor import InterceptContext
+from tests.shim_js import run_shim
 
 HOST_URL = URL("https://www.amazon.it")
 PROXY_URL = URL("https://192.168.1.100:8123/auth/proxy")
@@ -377,15 +377,14 @@ async def test_ap_challenge_page_is_routed_through_proxy():
 
     await AmazonWAFInterceptor().on_page_html(ctx)
 
+    # The awswaf script loads through the proxy (absolute URL, so the proxy's
+    # relative-URL modifier leaves it alone).
     assert f'src="{PROXY_URL}/__amzn_host__{AP_WAF}/abc123/challenge.js"' in ctx.text
     assert f"https://{AP_WAF}/" not in ctx.text
+    # The shim runs before any page script.
     shim = ctx.text.index("<script>(function(){var pp=")
     assert shim == ctx.text.index("<head>") + len("<head>")
-    assert 'var pp="/auth/proxy";' in ctx.text
-    assert 'var realPath="/ax/aaut/verify/ap/challenge";' in ctx.text
-    assert 'var realQuery="?aamationToken=T&useDiv=true";' in ctx.text
-    assert 'var amazonHost="www.amazon.it";' in ctx.text
-    assert f'var wafHost="{AP_WAF}";' in ctx.text
+    assert shim < ctx.text.index("m.media-amazon.com/images/I/app.js")
 
 
 @pytest.mark.asyncio
@@ -398,25 +397,36 @@ async def test_ap_challenge_ajax_html_is_patched():
 
     body = ctx.body.decode()
     assert f"/auth/proxy/__amzn_host__{AP_WAF}/abc123/challenge.js" in body
-    assert 'var realPath="/aaut/verify/ap";' in body
+    # The injected shim works in this context too.
+    shim = run_shim(body, f"{PROXY_URL}/ax/claim", ["/aaut/verify/ap/x"])
+    assert shim["xhr"] == ["/auth/proxy/aaut/verify/ap/x"]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "url",
-    [
-        "https://www.amazon.it/ap/signin",
-        "https://www.amazon.it/ax/claim",
-        "https://www.amazon.it/ap/cvf/request",
-    ],
+    "url", ["https://www.amazon.it/ap/signin", "https://www.amazon.it/ax/claim"]
 )
 async def test_ap_challenge_other_pages_untouched(url):
-    """Only /aaut/verify/ap pages get the AAUT routing shim."""
-    ctx = _ap_ctx(url, text=AP_PAGE)
+    """Pages other than /aaut/verify/ap are served unchanged."""
+    ctx = _ap_ctx(url, text=AP_PAGE, body=AP_PAGE.encode())
+    interceptor = AmazonWAFInterceptor()
+
+    await interceptor.on_page_html(ctx)
+    await interceptor.on_ajax_html(ctx)
+
+    assert ctx.text == AP_PAGE
+    assert ctx.body == AP_PAGE.encode()
+
+
+@pytest.mark.asyncio
+async def test_ap_challenge_shim_not_added_to_cvf_pages():
+    """CVF pages keep the existing CVF handling only."""
+    ctx = _ap_ctx("https://www.amazon.it/ap/cvf/request", text=AP_PAGE)
 
     await AmazonWAFInterceptor().on_page_html(ctx)
 
-    assert "var realPath=" not in (ctx.text or "")
+    assert "[AMP] CVF form submit BLOCKED" in ctx.text  # CVF handling ran
+    assert "var realPath=" not in ctx.text  # the AAUT shim's marker
 
 
 @pytest.mark.asyncio
@@ -426,45 +436,94 @@ async def test_ap_challenge_keeps_percent_encoding():
 
     await AmazonWAFInterceptor().on_page_html(ctx)
 
-    assert 'var realPath="/ax/aaut/verify/ap/a%20b";' in ctx.text
-    assert 'var realQuery="?token=A%23B";' in ctx.text
+    href = run_shim(ctx.text, f"{PROXY_URL}/ax/claim", [])["href"]
+    assert href == f"{PROXY_URL}/ax/aaut/verify/ap/a%20b?token=A%23B"
+    assert URL(href).fragment == ""
+
+
+AP_URLS = [
+    "/aaut/verify/ap?options=%7B%7D",  # root-relative Amazon path
+    "/ait/voucher",  # same-host AWS WAF path
+    f"https://{AP_WAF}/abc123/verify",  # AWS WAF host
+    "https://fls-eu.amazon.it/1/batch",  # subdomain of the proxy's target domain
+    "https://www.amazon.it/ax/claim?x=1",  # the proxy's target host
+    "https://www.amazon.com.mx/gp/x",  # another storefront: not routable, left alone
+    "https://m.media-amazon.com/images/I/a.png",  # static asset: left alone
+    "verify?c=2",  # relative: resolves inside the proxy once the address bar is fixed
+]
+
+
+def _expected(pp):
+    return [
+        "/aaut/verify/ap?options=%7B%7D" if pp == "" else f"{pp}/aaut/verify/ap?options=%7B%7D",
+        f"{pp}/__amzn_host__{AP_WAF}/ait/voucher",
+        f"{pp}/__amzn_host__{AP_WAF}/abc123/verify",
+        f"{pp}/__amzn_host__fls-eu.amazon.it/1/batch",
+        f"{pp}/ax/claim?x=1",
+        "https://www.amazon.com.mx/gp/x",
+        "https://m.media-amazon.com/images/I/a.png",
+        "verify?c=2",
+    ]
 
 
 @pytest.mark.asyncio
-async def test_ap_challenge_routes_every_storefront():
-    """The account host is matched first; any amazon.<tld> storefront is routed."""
-    ctx = _ap_ctx(
-        "https://www.amazon.com.mx/ax/aaut/verify/ap/challenge?aamationToken=T", text=AP_PAGE
+@pytest.mark.parametrize(
+    ("access_url", "pp"),
+    [
+        (PROXY_URL, "/auth/proxy"),
+        (URL("https://ha.example:8123/"), ""),  # proxy mounted at /
+    ],
+)
+async def test_ap_challenge_shim_routing(access_url, pp):
+    """Execute the shim: every request lands where the proxy can serve it."""
+    ctx = _ap_ctx(text=AP_PAGE, access_url=access_url)
+    await AmazonWAFInterceptor().on_page_html(ctx)
+
+    origin = str(access_url.origin())
+    result = run_shim(ctx.text, f"{origin}{pp}/ax/claim?openid.mode=x", AP_URLS)
+
+    challenge = f"{origin}{pp}/ax/aaut/verify/ap/challenge?aamationToken=T&useDiv=true"
+    assert result["href"] == challenge
+    # Relative URLs now resolve inside the proxy, under the real challenge path.
+    assert str(URL(challenge).join(URL("verify?c=2"))) == (
+        f"{origin}{pp}/ax/aaut/verify/ap/verify?c=2"
     )
-
-    await AmazonWAFInterceptor().on_page_html(ctx)
-
-    assert 'var amazonHost="www.amazon.com.mx";' in ctx.text
-    assert ctx.text.index("p.hostname===amazonHost") < ctx.text.index("amz.test(p.hostname)")
-    amz = re.compile(re.search(r"var amz=/(.*?)/i;", ctx.text).group(1), re.IGNORECASE)
-    for host in (
-        "www.amazon.com.mx",
-        "fls-na.amazon.com",
-        "www.amazon.co.uk",
-        "www.amazon.co.jp",
-        "www.amazon.com.au",
-        "www.amazon.de",
-        "x.auth.amazoncognito.com",
-    ):
-        assert amz.search(host), host
-    for host in ("m.media-amazon.com", "amazon.evil.com", "192.168.1.100"):
-        assert not amz.search(host), host
+    # Every way the page can send a request is routed the same way.
+    for channel in ("xhr", "fetch", "fetchRequest", "beacon", "formSubmit", "formEvent"):
+        assert result[channel] == _expected(pp), channel
+    # Page code still sees the URLs it asked for.
+    assert result["responseURL"] == AP_URLS
+    assert result["fetchUrl"] == [
+        url if url != sent else "browser-saw" for url, sent in zip(AP_URLS, _expected(pp))
+    ]
+    # AWS WAF's /problem request reports the Amazon domain, not the proxy's.
+    problem = run_shim(
+        ctx.text, f"{origin}{pp}/ax/claim", [f"https://{AP_WAF}/abc/problem?domain=ha.example"]
+    )
+    assert problem["fetch"] == [f"{pp}/__amzn_host__{AP_WAF}/abc/problem?domain=www.amazon.it"]
 
 
 @pytest.mark.asyncio
-async def test_ap_challenge_root_mounted_proxy():
-    """A proxy mounted at / uses an empty prefix (root paths already hit it)."""
-    ctx = _ap_ctx(text=AP_PAGE, access_url=URL("https://ha.example:8123/"))
+async def test_ap_challenge_shim_routes_only_hosts_on_request_accepts():
+    """Every /__amzn_host__ URL the shim produces passes on_request's allowlist."""
+    interceptor = AmazonWAFInterceptor()
+    ctx = _ap_ctx(text=AP_PAGE)
+    await interceptor.on_page_html(ctx)
+    rewritten = run_shim(ctx.text, f"{PROXY_URL}/ax/claim", AP_URLS)["xhr"]
 
-    await AmazonWAFInterceptor().on_page_html(ctx)
-
-    assert 'var pp="";' in ctx.text
-    assert f'src="https://ha.example:8123/__amzn_host__{AP_WAF}/' in ctx.text
+    routed = [u for u in rewritten if "/__amzn_host__" in u]
+    assert len(routed) == 3
+    for url in routed:
+        req = MagicMock()
+        req.url = URL(f"{PROXY_URL.origin()}{url}")
+        req.query_string = req.url.query_string
+        route = _make_ctx(request=req)
+        await interceptor.on_request(route)
+        assert route.short_circuit is None, url
+        assert URL(route.site).host in (AP_WAF, "fls-eu.amazon.it")
+    # A storefront outside the proxy's target domain is not rewritten into a route
+    # that on_request would reject.
+    assert "https://www.amazon.com.mx/gp/x" in rewritten
 
 
 @pytest.mark.asyncio
@@ -485,15 +544,23 @@ async def test_ap_challenge_shim_without_head(page, before_shim):
     assert ctx.text.endswith(page[len(before_shim) :])
 
 
-@pytest.mark.asyncio
-async def test_ap_challenge_values_are_escaped():
-    """Values from Amazon's URL can't close the injected <script>."""
-    ctx = _ap_ctx("https://www.amazon.it/ax/aaut/verify/ap/challenge?x=%3C/script%3E", text=AP_PAGE)
+def test_ap_challenge_shim_escapes_script_values():
+    """A literal "</script>" in any value can't close the injected <script>.
 
-    await AmazonWAFInterceptor().on_page_html(ctx)
+    The interceptor itself passes yarl's percent-encoded forms, so this guards the
+    shim builder directly with a raw (unencoded) URL.
+    """
+    raw = URL(
+        "https://www.amazon.it/ax/aaut/verify/ap/</script>?x=</script><script>evil()</script>",
+        encoded=True,
+    )
+    shim = _ap_challenge_shim("/auth/</script>", raw, "", "www.amazon.it", "x</script>")
 
-    shim = ctx.text[ctx.text.index("<script>(function(){") :]
-    assert "</script>" not in shim[: shim.index("})();</script>")]
+    assert shim.startswith("<script>") and shim.endswith("</script>")
+    assert shim.count("</script>") == 1  # only the shim's own closing tag
+    # ...and it still runs, with the values intact.
+    href = run_shim(shim, f"{PROXY_URL}/ax/claim", [])["href"]
+    assert URL(href).raw_path == "/auth/%3C/script%3E/ax/aaut/verify/ap/%3C/script%3E"
 
 
 @pytest.mark.asyncio
