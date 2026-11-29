@@ -110,3 +110,80 @@ async def test_claim_then_password(domain, password_action):
     assert "session-id=synthetic" in calls[2].headers["cookie"]
     assert "claim-token=synthetic" in calls[3].headers["cookie"]
     assert all("ha-session" not in req.headers.get("cookie", "") for req in calls)
+
+
+AP_CHALLENGE = "/ax/aaut/verify/ap/challenge?aamationToken=SYNTHETIC&locale=en-US&useDiv=true"
+WAF_HOST = "abc123.us-east-1.token.awswaf.com"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mount", ["/proxy", "/auth/alexamedia/proxy/FLOW1"])
+async def test_claim_answered_with_aaut_captcha(mount):
+    """The /ax/claim -> /aaut/verify/ap CAPTCHA page and its requests stay in the proxy."""
+    from authcaptureproxy.examples.amazon_waf import AmazonWAFInterceptor
+
+    origin = "https://www.amazon.com"
+    calls = []
+    challenge = (
+        "<html><head><meta charset='utf-8'>"
+        f"<script src='https://{WAF_HOST}/abc123/challenge.js'></script></head>"
+        "<body><div id='aa-challenge-whole-page-iframe'></div>"
+        "<script>fetch('/aaut/verify/ap?options=%7B%7D')</script></body></html>"
+    )
+
+    def upstream(request):
+        calls.append(request)
+        path = request.url.path
+        if path == "/ap/register":
+            body = _form("/ax/claim?arb=EMAIL", "email", "SIGNIN_CLAIM_COLLECT")
+        elif path == "/ax/claim":
+            return httpx.Response(302, headers={"Location": AP_CHALLENGE})
+        elif path == "/ax/aaut/verify/ap/challenge":
+            body = challenge
+        else:  # the CAPTCHA's own requests, proxied back to Amazon / AWS WAF
+            body = "ok"
+        return httpx.Response(200, text=body, headers={"Content-Type": "text/html; charset=utf-8"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as session:
+        proxy = AuthCaptureProxy(
+            URL(f"http://127.0.0.1{mount}"), URL(origin + "/ap/register"), session=session
+        )
+        proxy.interceptors = [AmazonWAFInterceptor()]
+        app = web.Application()
+        app.router.add_route("*", "/{tail:.*}", proxy.all_handler)
+        async with TestClient(TestServer(app)) as browser:
+            proxy._proxy_url = browser.make_url(mount)
+            nav = {"Sec-Fetch-Mode": "navigate"}
+            page = await browser.get(mount, headers=nav)
+            form = BeautifulSoup(await page.text(), "html.parser").find("form")
+            response = await browser.post(
+                URL(form["action"]).path_qs,
+                data={"email": "synthetic@example.invalid", "appAction": "SIGNIN_CLAIM_COLLECT"},
+                headers=nav,
+            )
+            html = await response.text()
+
+            # The challenge page is served with the routing shim before any page script.
+            assert html.index("<script>(function(){var pp=") < html.index("challenge.js")
+            assert f'var pp="{mount}";' in html
+            assert 'var realPath="/ax/aaut/verify/ap/challenge";' in html
+            assert 'var amazonHost="www.amazon.com";' in html
+            # The awswaf script loads through the proxy, and the proxy's own URL
+            # modifiers didn't prefix it a second time.
+            waf_src = BeautifulSoup(html, "html.parser").find("script", src=True)["src"]
+            assert URL(waf_src).path == f"{mount}/__amzn_host__{WAF_HOST}/abc123/challenge.js"
+            assert URL(waf_src).origin() == proxy.access_url().origin()
+
+            # What the shim turns the page's requests into reaches the right upstream.
+            ajax = {"Sec-Fetch-Mode": "cors"}
+            await browser.get(f"{mount}/aaut/verify/ap?options=%7B%7D", headers=ajax)
+            await browser.get(URL(waf_src).path, headers=ajax)
+
+    urls = [str(c.url) for c in calls]
+    assert urls[:3] == [
+        origin + "/ap/register",
+        origin + "/ax/claim?arb=EMAIL",
+        origin + AP_CHALLENGE,
+    ]
+    assert urls[3] == origin + "/aaut/verify/ap?options=%7B%7D"
+    assert urls[4] == f"https://{WAF_HOST}/abc123/challenge.js"

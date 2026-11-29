@@ -2,7 +2,8 @@
 
 import base64
 import json
-from unittest.mock import MagicMock
+import re
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
@@ -350,3 +351,164 @@ async def test_on_page_html_no_text():
 
     await interceptor.on_page_html(ctx)
     assert ctx.text == ""
+
+
+# --- /aaut/verify/ap CAPTCHA (email-first /ax/claim step) ---
+
+AP_URL = "https://www.amazon.it/ax/aaut/verify/ap/challenge?aamationToken=T&useDiv=true"
+AP_WAF = "abc123.eu-west-1.token.awswaf.com"
+AP_PAGE = (
+    '<html><head><meta charset="utf-8">'
+    '<script src="https://m.media-amazon.com/images/I/app.js"></script></head>'
+    f'<body><script src="https://{AP_WAF}/abc123/challenge.js"></script></body></html>'
+)
+
+
+def _ap_ctx(response_url=AP_URL, **kwargs):
+    response = MagicMock()
+    response.url = URL(response_url)
+    return _make_ctx(response=response, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_ap_challenge_page_is_routed_through_proxy():
+    """The challenge page gets the routing shim and a proxied awswaf script."""
+    ctx = _ap_ctx(text=AP_PAGE)
+
+    await AmazonWAFInterceptor().on_page_html(ctx)
+
+    assert f'src="{PROXY_URL}/__amzn_host__{AP_WAF}/abc123/challenge.js"' in ctx.text
+    assert f"https://{AP_WAF}/" not in ctx.text
+    shim = ctx.text.index("<script>(function(){var pp=")
+    assert shim == ctx.text.index("<head>") + len("<head>")
+    assert 'var pp="/auth/proxy";' in ctx.text
+    assert 'var realPath="/ax/aaut/verify/ap/challenge";' in ctx.text
+    assert 'var realQuery="?aamationToken=T&useDiv=true";' in ctx.text
+    assert 'var amazonHost="www.amazon.it";' in ctx.text
+    assert f'var wafHost="{AP_WAF}";' in ctx.text
+
+
+@pytest.mark.asyncio
+async def test_ap_challenge_ajax_html_is_patched():
+    """Script-fetched /aaut/verify/ap HTML gets the same treatment."""
+    ctx = _ap_ctx("https://www.amazon.it/aaut/verify/ap?options=%7B%7D", body=AP_PAGE.encode())
+    ctx.request.url = URL(f"{PROXY_URL}/aaut/verify/ap?options=%7B%7D")
+
+    await AmazonWAFInterceptor().on_ajax_html(ctx)
+
+    body = ctx.body.decode()
+    assert f"/auth/proxy/__amzn_host__{AP_WAF}/abc123/challenge.js" in body
+    assert 'var realPath="/aaut/verify/ap";' in body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://www.amazon.it/ap/signin",
+        "https://www.amazon.it/ax/claim",
+        "https://www.amazon.it/ap/cvf/request",
+    ],
+)
+async def test_ap_challenge_other_pages_untouched(url):
+    """Only /aaut/verify/ap pages get the AAUT routing shim."""
+    ctx = _ap_ctx(url, text=AP_PAGE)
+
+    await AmazonWAFInterceptor().on_page_html(ctx)
+
+    assert "var realPath=" not in (ctx.text or "")
+
+
+@pytest.mark.asyncio
+async def test_ap_challenge_keeps_percent_encoding():
+    """Encoded characters stay encoded; a decoded %23 would become a fragment."""
+    ctx = _ap_ctx("https://www.amazon.it/ax/aaut/verify/ap/a%20b?token=A%23B", text=AP_PAGE)
+
+    await AmazonWAFInterceptor().on_page_html(ctx)
+
+    assert 'var realPath="/ax/aaut/verify/ap/a%20b";' in ctx.text
+    assert 'var realQuery="?token=A%23B";' in ctx.text
+
+
+@pytest.mark.asyncio
+async def test_ap_challenge_routes_every_storefront():
+    """The account host is matched first; any amazon.<tld> storefront is routed."""
+    ctx = _ap_ctx(
+        "https://www.amazon.com.mx/ax/aaut/verify/ap/challenge?aamationToken=T", text=AP_PAGE
+    )
+
+    await AmazonWAFInterceptor().on_page_html(ctx)
+
+    assert 'var amazonHost="www.amazon.com.mx";' in ctx.text
+    assert ctx.text.index("p.hostname===amazonHost") < ctx.text.index("amz.test(p.hostname)")
+    amz = re.compile(re.search(r"var amz=/(.*?)/i;", ctx.text).group(1), re.IGNORECASE)
+    for host in (
+        "www.amazon.com.mx",
+        "fls-na.amazon.com",
+        "www.amazon.co.uk",
+        "www.amazon.co.jp",
+        "www.amazon.com.au",
+        "www.amazon.de",
+        "x.auth.amazoncognito.com",
+    ):
+        assert amz.search(host), host
+    for host in ("m.media-amazon.com", "amazon.evil.com", "192.168.1.100"):
+        assert not amz.search(host), host
+
+
+@pytest.mark.asyncio
+async def test_ap_challenge_root_mounted_proxy():
+    """A proxy mounted at / uses an empty prefix (root paths already hit it)."""
+    ctx = _ap_ctx(text=AP_PAGE, access_url=URL("https://ha.example:8123/"))
+
+    await AmazonWAFInterceptor().on_page_html(ctx)
+
+    assert 'var pp="";' in ctx.text
+    assert f'src="https://ha.example:8123/__amzn_host__{AP_WAF}/' in ctx.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("page", "before_shim"),
+    [
+        ('<body><p>x</p><script src="/a.js"></script></body>', "<body><p>x</p>"),
+        ("<body><p>x</p></body>", ""),
+    ],
+)
+async def test_ap_challenge_shim_without_head(page, before_shim):
+    """Without a <head>, the shim still runs before any page script."""
+    ctx = _ap_ctx(text=page)
+
+    await AmazonWAFInterceptor().on_page_html(ctx)
+
+    assert ctx.text.startswith(before_shim + "<script>(function(){var pp=")
+    assert ctx.text.endswith(page[len(before_shim) :])
+
+
+@pytest.mark.asyncio
+async def test_ap_challenge_values_are_escaped():
+    """Values from Amazon's URL can't close the injected <script>."""
+    ctx = _ap_ctx("https://www.amazon.it/ax/aaut/verify/ap/challenge?x=%3C/script%3E", text=AP_PAGE)
+
+    await AmazonWAFInterceptor().on_page_html(ctx)
+
+    shim = ctx.text[ctx.text.index("<script>(function(){") :]
+    assert "</script>" not in shim[: shim.index("})();</script>")]
+
+
+@pytest.mark.asyncio
+async def test_ap_challenge_patch_failure_serves_original(caplog):
+    """A patching error is logged and the original page/body is served."""
+    ctx = _ap_ctx(text=AP_PAGE, body=AP_PAGE.encode())
+    interceptor = AmazonWAFInterceptor()
+
+    with patch(
+        "authcaptureproxy.examples.amazon_waf._patch_ap_challenge",
+        side_effect=ValueError("boom"),
+    ):
+        await interceptor.on_page_html(ctx)
+        await interceptor.on_ajax_html(ctx)
+
+    assert ctx.text == AP_PAGE
+    assert ctx.body == AP_PAGE.encode()
+    assert caplog.text.count("CAPTCHA") == 2
