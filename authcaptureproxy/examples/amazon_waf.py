@@ -9,6 +9,7 @@ This interceptor handles:
 - CVF (Customer Verification Flow) POST data modification with aamation token validation
 - P shim and jQuery shim injection for Amazon's A-framework in AJAX responses
 - Submit blocker and AJAX proxy injection for CVF full-page navigations
+- Proxy routing for the AAUT CAPTCHA (/aaut/verify/ap) shown on the /ax/claim step
 """
 
 import base64
@@ -21,6 +22,151 @@ from yarl import URL
 from authcaptureproxy.interceptor import BaseInterceptor, InterceptContext
 
 _LOGGER = logging.getLogger(__name__)
+
+# Amazon can answer the email-first /ax/claim step with a redirect to this CAPTCHA:
+#   POST /ax/claim -> 302 -> /ax/aaut/verify/ap/challenge?aamationToken=...&useDiv=true
+# The proxy follows the redirect server-side, so the browser renders the challenge while
+# its address bar still shows <proxy>/ax/claim. The page's scripts then request
+# root-relative Amazon paths (/aaut/verify/ap..., /ax/aaut/verify/ap/...) that miss the
+# proxy entirely (404 from the proxy's host), so the CAPTCHA never renders.
+_AP_CHALLENGE_PATH = "/aaut/verify/ap"
+_AWSWAF_URL_RE = re.compile(r"https://([a-z0-9.\-]+\.awswaf\.com)/", re.IGNORECASE)
+
+
+def _amzn_host_pattern(host_url: URL) -> str:
+    """Return the regex of hosts the proxy will reach via ``/__amzn_host__<host>/``.
+
+    The proxy's own target domain (and its subdomains) plus the AWS WAF, Cognito and
+    image hosts Amazon's login pages use. Shared by ``on_request`` (which enforces it)
+    and the /aaut/verify/ap shim (which must only produce routes it accepts).
+    """
+    root_host = re.sub(r"^www\.", "", str(host_url.host or ""))
+    return (
+        rf"(^|\.)({re.escape(root_host)}"
+        r"|awswaf\.com|amazoncognito\.com|ssl-images-amazon\.com)$"
+    )
+
+
+def _js_str(value: str) -> str:
+    """Encode a string as a JavaScript literal that is safe inside <script>."""
+    return _json.dumps(value).replace("</", "<\\/")
+
+
+def _ap_challenge_shim(
+    path_prefix: str, real: URL, waf_host: str, amazon_host: str, allowed_hosts: str
+) -> str:
+    """Return the <script> that routes an /aaut/verify/ap page's requests via the proxy.
+
+    1. Corrects the address bar to the real challenge path inside the proxy, so relative
+       URLs resolve as they would on Amazon.
+    2. Wraps fetch, XMLHttpRequest.open, navigator.sendBeacon and form submission so
+       root-relative paths and the proxy's Amazon host go to <proxy><path>, same-host
+       /ait/ paths go to the WAF host, and other hosts the proxy accepts (see
+       ``_amzn_host_pattern``) use the /__amzn_host__ routing. Anything else is left
+       unchanged rather than rewritten to a route ``on_request`` would reject.
+    """
+    # Raw (still percent-encoded) forms: a decoded %23 would become a fragment.
+    real_query = f"?{real.raw_query_string}" if real.raw_query_string else ""
+    return (
+        "<script>(function(){"
+        f"var pp={_js_str(path_prefix)};"
+        f"var realPath={_js_str(real.raw_path)};"
+        f"var realQuery={_js_str(real_query)};"
+        f"var amazonHost={_js_str(amazon_host)};"
+        f"var wafHost={_js_str(waf_host)};"
+        f"var allowed=new RegExp({_js_str(allowed_hosts)});"
+        "try{if(location.pathname!==pp+realPath)"
+        "history.replaceState(history.state,'',pp+realPath+realQuery);}catch(e){}"
+        "function rw(u){try{"
+        "var p=new URL(String(u),location.href);"
+        "if(p.hostname===location.hostname){"
+        # /ait/ first: with a root mount (pp="") every same-host path is "in the proxy".
+        "if(wafHost&&p.pathname.indexOf('/ait/')===0)"
+        "return pp+'/__amzn_host__'+wafHost+p.pathname+p.search;"
+        "if(p.pathname===pp||p.pathname.indexOf(pp+'/')===0)return u;"
+        "return pp+p.pathname+p.search;}"
+        "if(amazonHost&&p.hostname===amazonHost)return pp+p.pathname+p.search;"
+        "if(allowed.test(p.hostname))"
+        "return pp+'/__amzn_host__'+p.hostname+p.pathname+p.search;"
+        "}catch(e){}return u;}"
+        "var origOpen=XMLHttpRequest.prototype.open;"
+        "XMLHttpRequest.prototype.open=function(m,u){"
+        "if(typeof u==='string'||u instanceof URL){"
+        "this.__origUrl=String(u);arguments[1]=rw(u);}"
+        "return origOpen.apply(this,arguments);};"
+        "var xrd=Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype,'responseURL');"
+        "if(xrd&&xrd.get)Object.defineProperty(XMLHttpRequest.prototype,'responseURL',"
+        "{get:function(){return this.__origUrl||xrd.get.call(this);},configurable:true});"
+        "var origFetch=window.fetch;"
+        "if(origFetch)window.fetch=function(i,n){"
+        "var url=(typeof i==='string'||i instanceof URL)?String(i):(i&&i.url);"
+        "if(!url)return origFetch.call(this,i,n);"
+        "var nu=rw(url);"
+        "if(amazonHost&&url.indexOf('/problem')!==-1)"
+        "nu=nu.replace(/domain=[^&]+/,'domain='+encodeURIComponent(amazonHost));"
+        "if(nu===url)return origFetch.call(this,i,n);"
+        "var req=(typeof i==='string'||i instanceof URL)?nu:new Request(nu,i);"
+        "return origFetch.call(this,req,n).then(function(r){"
+        "try{Object.defineProperty(r,'url',{value:url,configurable:true});}catch(e){}"
+        "return r;});};"
+        "var origBeacon=navigator.sendBeacon;"
+        "if(origBeacon)navigator.sendBeacon=function(u,d){"
+        "return origBeacon.call(this,rw(u),d);};"
+        "function fixForm(f){try{var a=f.getAttribute('action');"
+        "var n=rw(a||location.href);if(n!==a)f.setAttribute('action',n);}catch(e){}}"
+        "var origSubmit=HTMLFormElement.prototype.submit;"
+        "HTMLFormElement.prototype.submit=function(){fixForm(this);"
+        "return origSubmit.apply(this,arguments);};"
+        "document.addEventListener('submit',function(e){"
+        "if(e.target&&e.target.tagName==='FORM')fixForm(e.target);},true);"
+        "})();</script>"
+    )
+
+
+def _patch_ap_challenge(ctx: InterceptContext, html: str, real: URL) -> str:
+    """Return an /aaut/verify/ap CAPTCHA page with proxy routing applied."""
+    access = URL(str(ctx.access_url)).with_query({}).with_fragment(None)
+    # Still percent-encoded, like the location.pathname the shim compares it with.
+    path_prefix = access.raw_path.rstrip("/")
+    abs_prefix = str(access.with_path(path_prefix or "/", encoded=True)).rstrip("/")
+
+    # awswaf.com scripts load through the proxy. Absolute URLs, so the proxy's
+    # relative-URL modifier leaves them alone.
+    waf_hosts = sorted({m.group(1).lower() for m in _AWSWAF_URL_RE.finditer(html)})
+    for host in waf_hosts:
+        html = re.sub(
+            rf"https://{re.escape(host)}/",
+            f"{abs_prefix}/__amzn_host__{host}/",
+            html,
+            flags=re.IGNORECASE,
+        )
+
+    # Run before any page script: right after <head>, else before the first <script>.
+    host_url = URL(str(ctx.host_url))
+    script = _ap_challenge_shim(
+        path_prefix,
+        real,
+        waf_hosts[0] if waf_hosts else "",
+        host_url.host or "",
+        _amzn_host_pattern(host_url),
+    )
+    lower = html.lower()
+    head = lower.find("<head")
+    head_end = lower.find(">", head) + 1 if head >= 0 else 0
+    first_script = lower.find("<script")
+    if head_end > 0 and (first_script < 0 or head_end <= first_script):
+        pos = head_end
+    elif first_script >= 0:
+        pos = first_script
+    else:
+        pos = 0
+    _LOGGER.debug(
+        "Routing %s CAPTCHA via proxy (prefix %s, awswaf hosts %s)",
+        real.path,
+        path_prefix or "/",
+        waf_hosts,
+    )
+    return html[:pos] + script + html[pos:]
 
 
 class AmazonWAFInterceptor(BaseInterceptor):
@@ -56,12 +202,7 @@ class AmazonWAFInterceptor(BaseInterceptor):
             )
             return
         # Derive allowed hosts from the proxy target domain
-        _root_host = re.sub(r"^www\.", "", str(ctx.host_url.host or ""))
-        _allowed_host_pattern = (
-            rf"(^|\.)({re.escape(_root_host)}"
-            r"|awswaf\.com|amazoncognito\.com|ssl-images-amazon\.com)$"
-        )
-        if not re.search(_allowed_host_pattern, _alt_host):
+        if not re.search(_amzn_host_pattern(ctx.host_url), _alt_host):
             _LOGGER.warning(
                 "Blocked request to non-Amazon host via __amzn_host__: %s",
                 _alt_host,
@@ -161,6 +302,15 @@ class AmazonWAFInterceptor(BaseInterceptor):
         mini jQuery for CaptchaScript to execute. This hook also rewrites
         awswaf.com script sources to load through the proxy.
         """
+        if ctx.body and ctx.response is not None:
+            _real = URL(str(ctx.response.url))
+            if _AP_CHALLENGE_PATH in _real.path:
+                try:
+                    _html = ctx.body.decode("utf-8", errors="replace")
+                    ctx.body = _patch_ap_challenge(ctx, _html, _real).encode("utf-8")
+                except (AttributeError, TypeError, ValueError) as _e:
+                    _LOGGER.warning("Failed to patch %s CAPTCHA response: %s", _real.path, _e)
+                return
         _req_path = URL(str(ctx.request.url)).path
         if "/aaut/verify/cvf" not in _req_path or not ctx.body:
             return
@@ -309,7 +459,14 @@ class AmazonWAFInterceptor(BaseInterceptor):
         """
         if not ctx.text or not ctx.response:
             return
-        if "/ap/cvf/" not in URL(str(ctx.response.url)).path:
+        _real = URL(str(ctx.response.url))
+        if _AP_CHALLENGE_PATH in _real.path:
+            try:
+                ctx.text = _patch_ap_challenge(ctx, ctx.text, _real)
+            except (AttributeError, TypeError, ValueError) as _e:
+                _LOGGER.warning("Failed to patch %s CAPTCHA page: %s", _real.path, _e)
+            return
+        if "/ap/cvf/" not in _real.path:
             return
 
         _submit_blocker_js = (

@@ -110,3 +110,110 @@ async def test_claim_then_password(domain, password_action):
     assert "session-id=synthetic" in calls[2].headers["cookie"]
     assert "claim-token=synthetic" in calls[3].headers["cookie"]
     assert all("ha-session" not in req.headers.get("cookie", "") for req in calls)
+
+
+AP_CHALLENGE = "/ax/aaut/verify/ap/challenge?aamationToken=SYNTHETIC&locale=en-US&useDiv=true"
+WAF_HOST = "abc123.us-east-1.token.awswaf.com"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("domain", ["www.amazon.com", "www.amazon.com.mx"])
+@pytest.mark.parametrize("mount", ["/", "/proxy", "/auth/alexamedia/proxy/FLOW1"])
+async def test_claim_answered_with_aaut_captcha(mount, domain):
+    """The /ax/claim -> /aaut/verify/ap CAPTCHA page and its requests stay in the proxy.
+
+    The follow-up requests are produced by executing the injected shim on the page the
+    proxy actually served, then sent back through the proxy. Storefront URLs are routed
+    only when they belong to the login's own Amazon domain, matching on_request's
+    allowlist; another storefront's URL is left alone (on_request would reject it).
+    """
+    from authcaptureproxy.examples.amazon_waf import AmazonWAFInterceptor
+    from tests.shim_js import run_shim
+
+    origin = f"https://{domain}"
+    other = "www.amazon.com.mx" if domain == "www.amazon.com" else "www.amazon.com"
+    own_sub = "fls-na." + domain.removeprefix("www.")
+    other_sub = "fls-na." + other.removeprefix("www.")
+    calls = []
+    challenge = (
+        "<html><head><meta charset='utf-8'>"
+        f"<script src='https://{WAF_HOST}/abc123/challenge.js'></script></head>"
+        "<body><div id='aa-challenge-whole-page-iframe'></div></body></html>"
+    )
+    # What the challenge page's scripts request.
+    page_requests = [
+        "/aaut/verify/ap?options=%7B%7D",
+        "/ait/voucher",
+        f"https://{WAF_HOST}/abc123/verify",
+        f"https://{own_sub}/1/batch",  # this login's storefront: routed
+        f"https://{other_sub}/1/batch",  # another storefront: left alone
+    ]
+
+    def upstream(request):
+        calls.append(request)
+        path = request.url.path
+        if path == "/ap/register":
+            body = _form("/ax/claim?arb=EMAIL", "email", "SIGNIN_CLAIM_COLLECT")
+        elif path == "/ax/claim":
+            return httpx.Response(302, headers={"Location": AP_CHALLENGE})
+        elif path == "/ax/aaut/verify/ap/challenge":
+            body = challenge
+        else:  # the CAPTCHA's own requests, proxied back to Amazon / AWS WAF
+            return httpx.Response(200, text="ok", headers={"Content-Type": "text/plain"})
+        return httpx.Response(200, text=body, headers={"Content-Type": "text/html; charset=utf-8"})
+
+    prefix = mount.rstrip("/")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as session:
+        proxy = AuthCaptureProxy(
+            URL(f"http://127.0.0.1{mount}"), URL(origin + "/ap/register"), session=session
+        )
+        proxy.interceptors = [AmazonWAFInterceptor()]
+        app = web.Application()
+        app.router.add_route("*", "/{tail:.*}", proxy.all_handler)
+        async with TestClient(TestServer(app)) as browser:
+            proxy._proxy_url = browser.make_url(mount)
+            nav = {"Sec-Fetch-Mode": "navigate"}
+            page = await browser.get(mount, headers=nav)
+            form = BeautifulSoup(await page.text(), "html.parser").find("form")
+            response = await browser.post(
+                URL(form["action"]).path_qs,
+                data={"email": "synthetic@example.invalid", "appAction": "SIGNIN_CLAIM_COLLECT"},
+                headers=nav,
+            )
+            html = await response.text()
+
+            # The challenge page is served with the routing shim before any page script,
+            # and the awswaf script loads through the proxy without a doubled prefix.
+            assert html.index("<script>(function(){var pp=") < html.index("challenge.js")
+            waf_src = URL(BeautifulSoup(html, "html.parser").find("script", src=True)["src"])
+            assert waf_src.path == f"{prefix}/__amzn_host__{WAF_HOST}/abc123/challenge.js"
+            assert waf_src.origin() == proxy.access_url().origin()
+
+            # Execute the shim at the address the browser is on, then follow what it
+            # produced through the proxy: every routed URL must be accepted.
+            shim = run_shim(html, str(response.url), page_requests)
+            assert shim["href"] == str(browser.make_url(f"{prefix}{AP_CHALLENGE}"))
+            rewritten = shim["xhr"]
+            assert rewritten[3] == f"{prefix}/__amzn_host__{own_sub}/1/batch"
+            assert rewritten[4] == page_requests[4]  # other storefront: left alone
+            ajax = {"Sec-Fetch-Mode": "cors"}
+            for url in [waf_src.path, *rewritten[:4]]:
+                followed = await browser.get(url, headers=ajax)
+                assert await followed.text() == "ok", url
+            # Why the other storefront is left alone: the proxy rejects that route.
+            forced = await browser.get(f"{prefix}/__amzn_host__{other_sub}/1/batch", headers=ajax)
+            assert await forced.text() == "Host not allowed"
+
+    urls = [str(c.url) for c in calls]
+    assert urls[:3] == [
+        origin + "/ap/register",
+        origin + "/ax/claim?arb=EMAIL",
+        origin + AP_CHALLENGE,
+    ]
+    assert urls[3:] == [
+        f"https://{WAF_HOST}/abc123/challenge.js",
+        origin + "/aaut/verify/ap?options=%7B%7D",
+        f"https://{WAF_HOST}/ait/voucher",
+        f"https://{WAF_HOST}/abc123/verify",
+        f"https://{own_sub}/1/batch",
+    ]
