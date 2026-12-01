@@ -126,8 +126,9 @@ def _ap_challenge_shim(
 def _patch_ap_challenge(ctx: InterceptContext, html: str, real: URL) -> str:
     """Return an /aaut/verify/ap CAPTCHA page with proxy routing applied."""
     access = URL(str(ctx.access_url)).with_query({}).with_fragment(None)
-    path_prefix = access.path.rstrip("/")
-    abs_prefix = str(access.with_path(path_prefix or "/")).rstrip("/")
+    # Still percent-encoded, like the location.pathname the shim compares it with.
+    path_prefix = access.raw_path.rstrip("/")
+    abs_prefix = str(access.with_path(path_prefix or "/", encoded=True)).rstrip("/")
 
     # awswaf.com scripts load through the proxy. Absolute URLs, so the proxy's
     # relative-URL modifier leaves them alone.

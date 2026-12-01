@@ -3,6 +3,7 @@
 import base64
 import json
 from unittest.mock import MagicMock, patch
+from urllib.parse import urljoin
 
 import httpx
 import pytest
@@ -472,6 +473,8 @@ def _expected(pp):
     [
         (PROXY_URL, "/auth/proxy"),
         (URL("https://ha.example:8123/"), ""),  # proxy mounted at /
+        # Percent-encoded mount: the shim compares against location.pathname, which stays encoded.
+        (URL("https://ha.example:8123/proxy%20mount"), "/proxy%20mount"),
     ],
 )
 async def test_ap_challenge_shim_routing(access_url, pp):
@@ -485,9 +488,7 @@ async def test_ap_challenge_shim_routing(access_url, pp):
     challenge = f"{origin}{pp}/ax/aaut/verify/ap/challenge?aamationToken=T&useDiv=true"
     assert result["href"] == challenge
     # Relative URLs now resolve inside the proxy, under the real challenge path.
-    assert str(URL(challenge).join(URL("verify?c=2"))) == (
-        f"{origin}{pp}/ax/aaut/verify/ap/verify?c=2"
-    )
+    assert urljoin(challenge, "verify?c=2") == f"{origin}{pp}/ax/aaut/verify/ap/verify?c=2"
     # Every way the page can send a request is routed the same way.
     for channel in ("xhr", "fetch", "fetchRequest", "beacon", "formSubmit", "formEvent"):
         assert result[channel] == _expected(pp), channel
