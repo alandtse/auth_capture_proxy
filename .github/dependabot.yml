@@ -2,6 +2,8 @@ version: 2
 updates:
   - package-ecosystem: "pip"
     directory: "/"
+    # Update poetry.lock without raising the minimum versions consumers must install
+    versioning-strategy: increase-if-necessary
     schedule:
       interval: "weekly"
   - package-ecosystem: "github-actions"

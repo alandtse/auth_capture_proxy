@@ -22,6 +22,7 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Intended Audience :: Developers",
     "Operating System :: OS Independent",
     "Environment :: Console",
@@ -29,13 +30,15 @@ classifiers = [
 ]
 keywords = [""]
 requires-python = ">=3.11"
+# These ranges are what consumers (Home Assistant integrations) must satisfy, so keep
+# them wide. Test against newer versions through poetry.lock instead of raising minimums.
 dependencies = [
     "typer>=0.3, <1.0",
     "aiohttp>=3.0.0, <4.0.0",
-    "multidict>=6.9.1, <7.0.0",
+    "multidict>=6.0.0, <7.0.0",
     "yarl>=1.0.0, <2.0.0",
     "beautifulsoup4>=4.0.0, <5.0.0",
-    "httpx",
+    "httpx<1.0",
 ]
 
 [project.urls]
@@ -56,28 +59,32 @@ include = ["README.md", "LICENSE.txt", "CHANGELOG.md"]
 [tool.poetry.group.dev.dependencies]
 bandit = ">=1.7, <2.0"
 black = ">=26.10.1"
-coverage = { extras = ["toml"], version = "^5" }
-flake8 = ">=3.9, <8.0"
-flake8-bugbear = ">=20.11, <25.0"
+coverage = ">=7"
+flake8 = ">=7"
+flake8-bugbear = ">=24"
 flake8-docstrings = "^1"
 pre-commit = ">=3.5.0"
-pre-commit-hooks = ">=3.4, <4.0"
-pytest = "^7"
-pytest-cov = "^2"
-sphinx = ">=4"
-sphinx-autoapi = ">=1"
+pre-commit-hooks = ">=6"
+pytest = ">=9.0.3"
+pytest-cov = ">=7"
+sphinx = ">=8"
+sphinx-autoapi = ">=3"
 sphinx-copybutton = ">=0.3.1"
-sphinx-rtd-theme = ">=0.5"
+sphinx-rtd-theme = ">=3"
 tomlkit = ">=0.7"
-mypy = ">=0.790, <1.0"
-hypothesis = "^6"
-xdoctest = ">=0.15, <1.0"
-python-semantic-release = "^9"
-coveralls = "^3"
-pytest-asyncio = ">=0.14.0, <1"
-tox-gh-actions = ">=2.4.0, <3"
-tox-poetry = ">=0.3.0, <1"
-isort = "^5"
+mypy = ">=1"
+hypothesis = ">=6"
+xdoctest = ">=1.2"
+python-semantic-release = "^10"
+pytest-asyncio = ">=1"
+tox-gh-actions = ">=3"
+isort = ">=6"
+# Lock only: soupsieve 4 fixes known advisories but needs Python 3.11.5+. Without this split,
+# Poetry locks the older version for every Python below 3.15.
+soupsieve = [
+    { version = ">=4.0", python = ">=3.11.5" },
+    { version = ">=2.10", python = "<3.11.5" },
+]
 
 [tool.poetry.extras]
 all = []
@@ -137,6 +144,7 @@ log_cli_level = "INFO"
 log_cli_format = "%(asctime)s [%(levelname)8s] %(name)s: %(message)s (%(filename)s:%(lineno)s)"
 log_cli_date_format = "%Y-%m-%d %H:%M:%S"
 asyncio_mode = "strict"
+asyncio_default_fixture_loop_scope = "function"
 
 [tool.commitizen]
 name = "cz_conventional_commits"
@@ -173,6 +181,7 @@ line-length = 100
 target-version = ["py311"]
 
 [tool.isort]
+profile = "black"
 line_length = 100
 
 [tool.bandit]
@@ -183,6 +192,15 @@ statistics = true
 
 [tool.pydocstyle]
 
-[mypy]
+[tool.mypy]
 check_untyped_defs = true
 strict_optional = true
+
+[[tool.mypy.overrides]]
+# autofill passes a plain dict to find_all(attrs=...), which bs4's type hints reject
+module = "authcaptureproxy.examples.modifiers"
+disable_error_code = ["call-overload"]
+
+[[tool.mypy.overrides]]
+module = "tests.*"
+check_untyped_defs = false

@@ -4,6 +4,7 @@ from typing import Any
 import pytest
 import httpx
 
+from aiohttp.base_protocol import BaseProtocol
 from aiohttp.streams import StreamReader
 from aiohttp.test_utils import make_mocked_request
 from multidict import CIMultiDict
@@ -55,11 +56,8 @@ async def _make_request(
 
     loop = asyncio.get_running_loop()
 
-    class MockProtocol(asyncio.BaseProtocol):
-        def __init__(self):
-            self._reading_paused = False
-
-    protocol = MockProtocol()
+    # Use the real protocol: aiohttp keeps changing what StreamReader calls on it.
+    protocol = BaseProtocol(loop)
 
     # aiohttp 3.9: StreamReader(protocol, limit, loop)
     # newer aiohttp: signature varies; keep this compatible.

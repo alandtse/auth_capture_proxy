@@ -27,15 +27,14 @@ def find(key: str, default: Optional[Any] = None, as_type: Type[Any] = str) -> O
     Returns:
         The value converted to ``as_type``, or ``default`` if it was not found
     """
-    at = _toml
+    at: Any = _toml
     for k in key.split("."):
         at = at.get(k, default)
     return as_type(at)
 
 
 # Basic information, used by Sphinx
-# Leave language as None unless you have multiple translations
-language = None
+language = "en"
 project = str(find("project.name", default=""))
 version = find("project.version", default="")
 release = version
