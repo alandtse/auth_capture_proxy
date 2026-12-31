@@ -3169,8 +3169,8 @@ version = "2.10"
 description = "A modern CSS selector implementation for Beautiful Soup."
 optional = false
 python-versions = ">=3.10"
-groups = ["main"]
-markers = "python_version < \"3.15\""
+groups = ["main", "dev"]
+markers = "python_full_version < \"3.11.5\""
 files = [
     {file = "soupsieve-2.10-py3-none-any.whl", hash = "sha256:8596eb8967d744174820280fa62b4542a2e955bfaccca73ed8a13c6eb8e9b502"},
     {file = "soupsieve-2.10.tar.gz", hash = "sha256:49e9380d7d2905463583bafe285e818c7366a9ed7b3aee221c1ac79c905d8bc0"},
@@ -3182,8 +3182,8 @@ version = "4.1.6"
 description = "A modern CSS selector implementation for Beautiful Soup."
 optional = false
 python-versions = ">=3.11.5"
-groups = ["main"]
-markers = "python_version >= \"3.15\""
+groups = ["main", "dev"]
+markers = "python_full_version >= \"3.11.5\""
 files = [
     {file = "soupsieve-4.1.6-py3-none-any.whl", hash = "sha256:85558f511c7d71e6695637939f3ff5997d54100abeca44df0d02903fe9368808"},
     {file = "soupsieve-4.1.6.tar.gz", hash = "sha256:7bf8e1f92ffd3fffa5ed6e6bea5522ffebb7ea54e1d50e53552f3f5973bd6290"},
@@ -3911,4 +3911,4 @@ propcache = ">=0.2.1"
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.11"
-content-hash = "d0813141a64cc323f36a498c3cc7a0f847a0bc795faddfc5c2571422c10c4eb2"
+content-hash = "f2802c5eac5289b1fd5eee606272d0d521b11b89f7ffd107eb9b83ec6c172dae"

@@ -79,6 +79,12 @@ python-semantic-release = "^10"
 pytest-asyncio = ">=1"
 tox-gh-actions = ">=3"
 isort = ">=6"
+# Lock only: soupsieve 4 fixes known advisories but needs Python 3.11.5+. Without this split,
+# Poetry locks the older version for every Python below 3.15.
+soupsieve = [
+    { version = ">=4.0", python = ">=3.11.5" },
+    { version = ">=2.10", python = "<3.11.5" },
+]
 
 [tool.poetry.extras]
 all = []

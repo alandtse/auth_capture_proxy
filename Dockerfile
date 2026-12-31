@@ -13,6 +13,7 @@ LABEL org.opencontainers.image.documentation="https://github.com/alandtse/auth_c
 
 # ENV no longer adds a layer in new Docker versions,
 # so we don't need to chain these in a single line
+ARG YOUR_ENV
 ENV YOUR_ENV=${YOUR_ENV}
 ENV PYTHONFAULTHANDLER=1
 ENV PYTHONUNBUFFERED=1
@@ -21,8 +22,6 @@ ENV PIP_NO_CACHE_DIR=off
 ENV PIP_DISABLE_PIP_VERSION_CHECK=on
 ENV PIP_DEFAULT_TIMEOUT=120
 ENV POETRY_VERSION=2.5.4
-
-ARG YOUR_ENV
 
 # System deps:
 RUN pip install "poetry==$POETRY_VERSION"
