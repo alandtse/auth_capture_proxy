@@ -114,7 +114,7 @@ def test_autofill():
     for form in [FORM, FORM_WITH_DATA, FORM_NO_NAME, FORM_NO_ID, build_random_html()]:
         result = modifiers.autofill(AUTOFILL_DICT, form)
         soup = bs(result, "html.parser")
-        for tag in soup.findAll("input"):
+        for tag in soup.find_all("input"):
             if tag.name in AUTOFILL_DICT:
                 assert tag.value == AUTOFILL_DICT[tag.name]
             if tag.id in AUTOFILL_DICT:

@@ -17,13 +17,14 @@ jobs:
           - "3.12"
           - "3.13"
           - "3.14"
+          - "3.15"
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: "Set up Python ${{ matrix.python-version }}"
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "${{ matrix.python-version }}"
       - name: Install build meta-dependencies
@@ -37,7 +38,10 @@ jobs:
       #   with:
       #     #github-token: #${{ secrets.GITHUB_TOKEN }}
       #     github-token: ${{ secrets.COVERALLS_REPO_TOKEN }}
-      - uses: codecov/codecov-action@v4
+      # Only the 3.11 job runs the tox "cov" environment that writes cov.xml
+      - uses: codecov/codecov-action@v7
+        if: matrix.python-version == '3.11'
         with:
+          files: cov.xml
           verbose: true # optional (default = false)
           token: ${{ secrets.CODECOV_TOKEN }}

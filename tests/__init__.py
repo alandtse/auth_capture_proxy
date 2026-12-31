@@ -139,7 +139,7 @@ class TestResources:
             try:
                 shutil.rmtree(str(path), **kwargs)  # type: ignore
             except OSError:
-                warn(f"Testing dir {path} could not be deleted")
+                warn(f"Testing dir {path} could not be deleted", stacklevel=2)
 
 
 __all__ = ["TestResources"]
