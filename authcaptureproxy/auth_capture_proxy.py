@@ -701,11 +701,22 @@ class AuthCaptureProxy:
                         )
                     return form_tag
 
+                def _resolve_outside_scripts(match):
+                    """Leave JavaScript alone; a form in it is part of a string."""
+                    script, tag, content = match.group(1, 2, 3)
+                    if not script:
+                        return _resolve_form_action(match)
+                    if re.search(r"type=[\"']?text/html", tag, re.IGNORECASE):
+                        # An html template
+                        content = re.sub(form_pattern, _resolve_form_action, content, flags=re.I)
+                    return tag + content
+
+                form_pattern = r"<form\b[^>]*>"
                 text = re.sub(
-                    r"<form\b[^>]*>",
-                    _resolve_form_action,
+                    rf"((<script\b[^>]*>)(.*?)(?=</script|\Z))|{form_pattern}",
+                    _resolve_outside_scripts,
                     text,
-                    flags=re.IGNORECASE,
+                    flags=re.IGNORECASE | re.DOTALL,
                 )
             # Run on_page_html interceptors (can inject scripts before modifiers)
             if text and content_type == "text/html":

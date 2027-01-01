@@ -97,7 +97,11 @@ async def replace_empty_action_urls(new_url: URL, html: Text) -> Text:
         return html
     soup: BeautifulSoup = BeautifulSoup(html, "html.parser")
     forms = [form for form in soup.find_all("form") if not str(form.get("action", "")).strip()]
-    if not forms:
+    templates = soup.find_all("script", type="text/html")
+    for template in templates:
+        for content in template.contents:
+            content.replace_with(await replace_empty_action_urls(new_url, str(content)))
+    if not forms and not templates:
         return html
     for form in forms:
         form["action"] = str(new_url)

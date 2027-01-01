@@ -234,12 +234,27 @@ async def test_pages_loading_together_keep_their_own_form_address():
 
 @pytest.mark.asyncio
 async def test_forms_inside_scripts_are_left_alone():
-    """Adding an action must not touch markup inside JavaScript strings."""
-    script = """<script>var s = "<form>", t = '<form>';</script>"""
+    """Setting an action must not touch markup inside JavaScript strings."""
+    script = """<script>var s = "<form>", t = `<form action="${to}"> <form action="">`;</script>"""
     page = f"<html><body>{script}</body></html>"
     async with proxied(lambda _: httpx.Response(200, text=page, headers=HTML)) as (_, browser):
         response = await browser.get(f"{MOUNT}/x", headers=NAVIGATE)
         assert script in await response.text()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("form", "expected"), [("", ""), (' action=""', ""), (' action="next"', "next")]
+)
+async def test_forms_inside_html_templates_get_an_address(form, expected):
+    """Templates held in <script type="text/html"> are html, unlike other scripts."""
+    page = f'<script type="text/html"><form{form}></form></script><form action="after"></form>'
+    async with proxied(lambda _: httpx.Response(200, text=page, headers=HTML)) as (_, browser):
+        response = await browser.get(f"{MOUNT}/login/page", headers=NAVIGATE)
+        soup = BeautifulSoup(await response.text(), "html.parser")
+        template = BeautifulSoup(soup.script.string, "html.parser")
+        assert URL(template.form["action"]).path == f"{MOUNT}/login/{expected or 'page'}"
+        assert URL(soup.form["action"]).path == f"{MOUNT}/login/after"
 
 
 @pytest.mark.asyncio
