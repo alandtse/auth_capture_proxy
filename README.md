@@ -28,6 +28,22 @@ To see basic usage look at the [proxy-example](authcaptureproxy/cli.py) that log
 python authcaptureproxy/cli.py proxy-example
 ```
 
+### Sites that rely on JavaScript
+
+The proxy rewrites URLs in the HTML it serves, but not URLs that scripts build in the browser. If a
+site's own scripts make requests that miss the proxy (often seen as 404s in the browser console), add
+the optional interceptor that routes them:
+
+```python
+from authcaptureproxy import AuthCaptureProxy, ScriptRoutingInterceptor
+
+proxy = AuthCaptureProxy(proxy_url, host_url)
+proxy.interceptors = [ScriptRoutingInterceptor()]
+```
+
+Pages can then no longer link to other parts of an application that shares the proxy's address. See the
+class's docstring for the details and for what it doesn't cover.
+
 [See the docs 📚](https://auth-capture-proxy.readthedocs.io/en/latest/) for more info.
 
 ## License
