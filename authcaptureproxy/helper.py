@@ -20,7 +20,9 @@ _LOGGER = logging.getLogger(__name__)
 
 
 _URL_HEADERS = {"referer", "location", "content-location", "refresh", "link"}
-_SECRET_HEADER = re.compile(r"cookie|auth|token|secret|session|key|csrf|xsrf", re.IGNORECASE)
+_SECRET_HEADER = re.compile(
+    r"cookie|auth|token|secret|session|key|csrf|xsrf|aamation", re.IGNORECASE
+)
 
 
 def redact_url(url: Any) -> str:
@@ -31,7 +33,22 @@ def redact_url(url: Any) -> str:
     """
     result = re.sub(r"^([a-z][a-z0-9+.-]*://)[^/?#@]*@", r"\1***@", str(url), flags=re.IGNORECASE)
     result = re.sub(r"#.+", "#***", result, flags=re.DOTALL)
-    return re.sub(r"(?<=[?&])([^=&#]*)=[^&#]*", r"\1=***", result)
+    return re.sub(
+        r"(?<=[?&])([^=&#]*)(=?)[^&#]*",
+        lambda match: f"{match[1]}=***" if match[2] else "***" if match[1] else "",
+        result,
+    )
+
+
+def redact_names(data: Mapping[str, Any]) -> List[str]:
+    """Return the field names of submitted data for logging.
+
+    A body sent with the wrong type can end up as a field name, so unusual ones are hidden.
+
+    Args:
+        data (Mapping[str, Any]): The submitted data.
+    """
+    return [name if re.fullmatch(r"[\w.:\[\]-]{1,64}", str(name)) else "***" for name in data]
 
 
 def redact_headers(headers: Mapping[str, Any]) -> Dict[str, Any]:
@@ -42,7 +59,7 @@ def redact_headers(headers: Mapping[str, Any]) -> Dict[str, Any]:
     """
     result: Dict[str, Any] = {}
     for name, value in headers.items():
-        if name.lower() in _URL_HEADERS:
+        if name.lower() in _URL_HEADERS or name.lower().endswith(("url", "uri")):
             result[name] = redact_url(value)
         else:
             result[name] = "***" if _SECRET_HEADER.search(name) else value

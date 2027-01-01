@@ -33,7 +33,8 @@ def _make_request(path="/proxy/some/page", method="GET", headers=None, query_str
     req.url = url
     req.scheme = "https"
     req.content_type = "application/x-www-form-urlencoded"
-    req.has_body = False
+    req.body_exists = False
+    req.rel_url = url.relative()
     req.query_string = query_string
     req.query = {}
     _headers = CIMultiDict(headers or {})

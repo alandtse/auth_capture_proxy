@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 from contextlib import asynccontextmanager
 
 import httpx
@@ -13,7 +14,15 @@ from multidict import MultiDict
 from yarl import URL
 
 from authcaptureproxy import AuthCaptureProxy
-from authcaptureproxy.helper import convert_multidict_to_dict, redact_headers, redact_url
+from authcaptureproxy.auth_capture_proxy import _parse_multipart_fields
+from authcaptureproxy.examples.modifiers import autofill, edit_form_tags
+from authcaptureproxy.helper import (
+    convert_multidict_to_dict,
+    redact_headers,
+    redact_names,
+    redact_url,
+)
+from authcaptureproxy.interceptor import BaseInterceptor
 
 SECRET = "S3CRET"  # nosec B105 - synthetic test value
 ORIGIN = "https://login.example.com"
@@ -182,6 +191,87 @@ def test_convert_multidict_keeps_every_value():
     assert convert_multidict_to_dict(multi, flat=True) == {"a": "3", "b": ""}
 
 
+@pytest.mark.asyncio
+async def test_form_body_on_an_unusual_method_is_forwarded():
+    """aiohttp doesn't parse forms for every method, so the body is passed on as it is."""
+    seen = []
+
+    def upstream(request):
+        seen.append((request.method, request.content))
+        return httpx.Response(200)
+
+    async with proxied(upstream) as (_, browser):
+        await browser.request("OPTIONS", f"{MOUNT}/f", data={"a": "1"}, headers=AJAX)
+    assert seen == [("OPTIONS", b"a=1")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("content_type", "body"),
+    [
+        ("application/json", b'{"a": 1}'),
+        ("multipart/form-data; boundary=x", b"--x--"),
+        ("multipart/form-data", b"no boundary"),
+        ("application/json; charset=bogus", b"{}"),
+        ("text/plain", b"text"),
+    ],
+)
+async def test_body_read_by_an_interceptor_or_malformed_is_forwarded(content_type, body):
+    """The body arrives even if an interceptor read it first or it can't be parsed."""
+    seen = []
+
+    def upstream(request):
+        seen.append(request)
+        return httpx.Response(200)
+
+    class Reader(BaseInterceptor):
+        async def on_request(self, ctx):
+            await ctx.request.read()
+
+    async with proxied(upstream) as (proxy, browser):
+        proxy.interceptors = [Reader()]
+
+        async def chunks():
+            yield body
+
+        headers = {**AJAX, "Content-Type": content_type}
+        response = await browser.post(f"{MOUNT}/f", data=chunks(), headers=headers)
+        assert response.status == 200
+    assert seen[0].content == body
+    # The browser's chunked encoding must not be combined with the new length.
+    assert "transfer-encoding" not in seen[0].headers
+    assert seen[0].headers["content-length"] == str(len(body))
+
+
+def test_multipart_fields():
+    """Names may be international; files are skipped; large bodies are fast."""
+    disposition = 'Content-Disposition: form-data; name="'
+    body = (
+        f'--b\r\n{disposition}naïve"\r\n\r\nzoë\r\n\r\n'
+        f'--b\r\n{disposition}f"; filename="f"\r\n\r\n' + "\r\n" * 2_000_000 + "\r\n--b--\r\n"
+    ).encode()
+    start = time.perf_counter()
+    fields = _parse_multipart_fields('multipart/form-data; boundary="b"', body)
+    assert fields == {"naïve": "zoë\r\n"}
+    assert time.perf_counter() - start < 1
+
+
+@pytest.mark.asyncio
+async def test_only_decodable_encodings_are_accepted():
+    """The site must not use an encoding that httpx can't decode."""
+    seen = []
+
+    def upstream(request):
+        seen.append(request.headers["accept-encoding"])
+        return httpx.Response(200)
+
+    async with proxied(upstream) as (proxy, browser):
+        proxy.session.headers["Accept-Encoding"] = "gzip, deflate"
+        for value in ("gzip, deflate, br, zstd", "br"):
+            await browser.get(f"{MOUNT}/x", headers={**AJAX, "Accept-Encoding": value})
+    assert seen == ["gzip, deflate", "identity"]
+
+
 # --- form actions ---------------------------------------------------------------------
 
 
@@ -204,7 +294,8 @@ async def test_form_without_address_submits_to_its_own_page(form, mount):
     async with proxied(upstream, mount=mount) as (_, browser):
         for step in ("one", "two", "three"):
             response = await browser.get(f"{prefix}/go/{step}", headers=NAVIGATE)
-            action = BeautifulSoup(await response.text(), "html.parser").form["action"]
+            form_tag = BeautifulSoup(await response.text(), "html.parser").form
+            action = response.url.join(URL(form_tag["action"]))
             assert URL(action).origin() == browser.make_url("/").origin()
             assert URL(action).path_qs == URL(f"{prefix}/login/{step}?a=1&b=/").path_qs
 
@@ -230,6 +321,87 @@ async def test_pages_loading_together_keep_their_own_form_address():
 
         pages = [f"p{number}" for number in range(8)]
         assert await asyncio.gather(*map(action, pages)) == [f"{MOUNT}/{p}" for p in pages]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("form", ['<form action="">', "<form>"])
+async def test_form_on_a_page_from_another_host_keeps_the_browser_address(form):
+    """The same path within the proxy would belong to the main host."""
+
+    class OtherHost(BaseInterceptor):
+        async def on_request(self, ctx):
+            ctx.site = "https://other.example.net/page?x=1"
+
+    async with proxied(lambda _: httpx.Response(200, text=form, headers=HTML)) as (proxy, browser):
+        proxy.interceptors = [OtherHost()]
+        response = await browser.get(f"{MOUNT}/__other__/page?x=1", headers=NAVIGATE)
+        action = BeautifulSoup(await response.text(), "html.parser").form["action"]
+        assert action == f"{MOUNT}/__other__/page?x=1"
+
+
+@pytest.mark.asyncio
+async def test_form_works_when_the_browser_uses_another_hostname():
+    """A form without an address stays on the hostname the browser is using."""
+    page = "<form></form>"
+    async with proxied(lambda _: httpx.Response(200, text=page, headers=HTML)) as (proxy, browser):
+        proxy._proxy_url = proxy._proxy_url.with_host("ha.local")
+        response = await browser.get(f"{MOUNT}/p", headers=NAVIGATE)
+        assert f'action="{MOUNT}/p"' in await response.text()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "before",
+    [
+        "<!-- <script> -->",
+        '<div title="<script>"></div>',
+        "<script>1</script>\n<p>\n",
+        '<script type = "text/html"><form action="x"></form></script>',
+    ],
+)
+async def test_relative_form_after_script_like_text(before):
+    """Text that looks like a script doesn't stop later forms being resolved."""
+    page = before + '<form id="f" action="next"></form>'
+    async with proxied(lambda _: httpx.Response(200, text=page, headers=HTML)) as (_, browser):
+        response = await browser.get(f"{MOUNT}/dir/page", headers=NAVIGATE)
+        form = BeautifulSoup(await response.text(), "html.parser").find("form", id="f")
+        assert URL(form["action"]).path == f"{MOUNT}/dir/next"
+
+
+@pytest.mark.parametrize("text", ["<script ", "<form ", "<form action='", "<!--<form>"])
+def test_hostile_markup_is_handled_quickly(text):
+    """Repeated unfinished tags must not take quadratic time."""
+    html = text * 40000
+    start = time.perf_counter()
+    edit_form_tags(html, lambda tag: tag)
+    assert time.perf_counter() - start < 2
+
+
+@pytest.mark.asyncio
+async def test_user_html_modifiers():
+    """They run before the built-in ones, can replace or disable them, and can be added late."""
+    page = '<a href="/rel"></a>'
+    seen = []
+
+    def mine(html):
+        seen.append(html)
+        return html
+
+    async with proxied(lambda _: httpx.Response(200, text=page, headers=HTML)) as (proxy, browser):
+
+        async def get():
+            return await (await browser.get(f"{MOUNT}/p", headers=NAVIGATE)).text()
+
+        modifiers = {"mine": mine}
+        proxy.modifiers = {"text/html": modifiers}
+        assert f'{MOUNT}/rel"' in await get()
+        assert seen == [page]
+        modifiers["late"] = mine
+        modifiers["prepend_relative_urls"] = lambda html: html
+        assert await get() == page.replace("></a>", "></a>")
+        assert len(seen) == 3
+        proxy.modifiers = {"text/html": {}}
+        assert await get() == page
 
 
 @pytest.mark.asyncio
@@ -313,11 +485,12 @@ async def test_debug_logs_do_not_contain_secrets(caplog):
     """Debug logs name what was sent without including the values."""
     page = '<form action="/next?csrf=S3CRET"><input name="password"></form>'
 
-    def upstream(_):
+    def upstream(request):
+        if request.url.path == "/redirect":
+            return httpx.Response(302, headers={"Location": f"{ORIGIN}/end?code=S3CRET"})
         headers = {**HTML, "Set-Cookie": "sid=S3CRET", "Location": "/?t=S3CRET"}
+        headers["amz-aamation-resp"] = "S3CRET"
         return httpx.Response(200, text=page, headers=headers)
-
-    from authcaptureproxy.examples.modifiers import autofill
 
     async with proxied(upstream) as (proxy, browser):
         proxy.modifiers = {"autofill": lambda html: autofill({"password": SECRET}, html)}
@@ -326,11 +499,17 @@ async def test_debug_logs_do_not_contain_secrets(caplog):
             **NAVIGATE,
             "Cookie": "ha=S3CRET",
             "Authorization": "Bearer S3CRET",
+            "X-Original-URL": "/?code=S3CRET",
             "Referer": str(browser.make_url(f"{MOUNT}/?code=S3CRET")),
         }
         url = f"{MOUNT}/signin?token=S3CRET"
         await browser.post(url, data={"password": SECRET}, headers=headers)
         await browser.post(url, json={"password": SECRET}, headers=headers)
+        mislabelled = {**headers, "Content-Type": "application/x-www-form-urlencoded"}
+        await browser.post(url, data='{"password": "S3CRET"}', headers=mislabelled)
+        proxy._host_url = URL("https://elsewhere.example.com")
+        proxy.redirect_filters = {"url": ["login"]}
+        await browser.get(f"{MOUNT}/redirect", headers=headers)
         proxy.tests = {"done": lambda *_: URL("/callback?code=S3CRET")}
         await browser.get(url, headers=headers, allow_redirects=False)
         proxy.tests = {"done": lambda *_: "welcome S3CRET"}
@@ -344,8 +523,9 @@ async def test_debug_logs_do_not_contain_secrets(caplog):
 
 def test_redaction_helpers():
     """Names and structure stay readable; values are hidden."""
+    assert redact_names({"user": 1, "a[b].c-d": 1, '{"p":1}': 1}) == ["user", "a[b].c-d", "***"]
     assert (
-        redact_url("https://u:p@h.com/a?x=1&y=2&z#f=3") == "https://***@h.com/a?x=***&y=***&z#***"
+        redact_url("https://u:p@h.com/a?x=1&y=2&z#f=3") == "https://***@h.com/a?x=***&y=***&***#***"
     )
     assert redact_url("/plain/path") == "/plain/path"
     assert redact_headers({"Cookie": "a", "Accept": "b", "Referer": "/?q=1", "X-Api-Key": "k"}) == {

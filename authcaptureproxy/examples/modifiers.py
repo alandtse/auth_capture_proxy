@@ -8,7 +8,8 @@ Example modifiers.
 import logging
 import re
 from functools import partial
-from typing import Callable, Dict, List, Optional, Text, cast
+from html.parser import HTMLParser
+from typing import Callable, Dict, List, Optional, Text, Tuple, cast
 
 from bs4 import BeautifulSoup  # type: ignore[import]
 from yarl import URL
@@ -108,7 +109,64 @@ async def replace_empty_action_urls(new_url: URL, html: Text) -> Text:
     return str(soup)
 
 
-async def prepend_relative_urls(base_url: URL, html: Text) -> Text:
+class _FormFinder(HTMLParser):
+    """Find the form tags in html, and the html templates held in script elements."""
+
+    def __init__(self, html: Text) -> None:
+        """Parse the html.
+
+        Args:
+            html (Text): Text to search
+        """
+        super().__init__(convert_charrefs=False)
+        self.forms: List[Tuple[int, int]] = []
+        self.templates: List[Tuple[int, int]] = []
+        self._template: Optional[int] = None
+        self._lines = [0, *(match.end() for match in re.finditer("\n", html))]
+        self.feed(html)
+        self.close()
+
+    def _position(self) -> int:
+        line, column = self.getpos()
+        return self._lines[line - 1] + column
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        """Note where a form tag or template starts."""
+        start = self._position()
+        end = start + len(self.get_starttag_text() or "")
+        if tag == "form":
+            self.forms.append((start, end))
+        elif tag == "script" and (dict(attrs).get("type") or "").strip().lower() == "text/html":
+            self._template = end
+
+    def handle_endtag(self, tag: str) -> None:
+        """Note where a template ends."""
+        if tag == "script" and self._template is not None:
+            self.templates.append((self._template, self._position()))
+            self._template = None
+
+
+def edit_form_tags(html: Text, edit: Callable[[Text], Text]) -> Text:
+    """Edit the opening tag of each form, leaving everything else exactly as it is.
+
+    Text that only looks like a form, such as a string in JavaScript, is left alone.
+
+    Args:
+        html (Text): Text to edit
+        edit (Callable[[Text], Text]): Function that takes a form tag and returns its replacement
+
+    Returns:
+        Text: Edited text
+    """
+    found = _FormFinder(html)
+    edits = [(span, edit) for span in found.forms]
+    edits += [(span, partial(edit_form_tags, edit=edit)) for span in found.templates]
+    for (start, end), function in sorted(edits, key=lambda item: item[0], reverse=True):
+        html = html[:start] + function(html[start:end]) + html[end:]
+    return html
+
+
+async def prepend_relative_urls(base_url: URL, html: Text, skip_empty: bool = False) -> Text:
     """Prepend relative urls with url host.
 
     This is intended to be used for to place the proxy_url in front of relative urls in src="/
@@ -116,6 +174,7 @@ async def prepend_relative_urls(base_url: URL, html: Text) -> Text:
     Args:
         base_url (URL): Base URL to prepend
         html (Text): Text to replace
+        skip_empty (bool): Whether to leave empty urls, which mean the page itself. Defaults to False.
 
     Returns:
         Text: Replaced text
@@ -123,7 +182,11 @@ async def prepend_relative_urls(base_url: URL, html: Text) -> Text:
     if not base_url:
         _LOGGER.debug("No base_url specified")
         return html
-    return await find_urls_bs4(partial(prepend_url, base_url), search={}, exceptions={}, html=html)
+
+    def prepend(url: URL) -> URL:
+        return url if skip_empty and not str(url) else prepend_url(base_url, url)
+
+    return await find_urls_bs4(prepend, search={}, exceptions={}, html=html)
 
 
 async def find_regex_urls(
