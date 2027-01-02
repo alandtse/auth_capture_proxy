@@ -8,20 +8,24 @@ Example modifiers.
 import logging
 import re
 from functools import partial
-from typing import Callable, Dict, List, Optional, Text, cast
+from html.parser import HTMLParser
+from typing import Callable, Dict, List, Optional, Text, Tuple, cast
 
 from bs4 import BeautifulSoup  # type: ignore[import]
 from yarl import URL
 
-from authcaptureproxy.helper import prepend_url, replace_empty_url, run_func, swap_url
+from authcaptureproxy.helper import (
+    prepend_url,
+    redact_url,
+    run_func,
+    swap_url,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
 
 def autofill(items: dict, html: Text) -> Text:
     """Autofill input tags in form.
-
-    WARNING: This modifier does not obfuscate debug logs.
 
     Args:
         items (dict): Dictionary of values to fill. The key the name or id of the form input to fill and the value is the value.
@@ -42,7 +46,7 @@ def autofill(items: dict, html: Text) -> Text:
         for html_tag in soup.find_all(attrs={"name": item}) + soup.find_all(attrs={"id": item}):
             if not html_tag.get("value"):
                 html_tag["value"] = value
-                _LOGGER.debug("Filled %s", str(html_tag))
+                _LOGGER.debug("Filled %s", item)
     return str(soup)
 
 
@@ -75,12 +79,15 @@ async def replace_matching_urls(old_url: URL, new_url: URL, html: Text) -> Text:
 
 
 async def replace_empty_action_urls(new_url: URL, html: Text) -> Text:
-    """Replace urls of empty action attributes.
+    """Set the action of forms that have none, or a blank one.
 
     For example, <form id="form" method="post" novalidate action="">
 
+    Such a form submits to the browser's address. That is the wrong page when the proxy
+    followed a redirect, because the browser still shows the address it asked for.
+
     Args:
-        new_url (URL): New url to replace.
+        new_url (URL): New url to use, normally the proxied url of the page itself.
         html (Text): Text to replace
 
     Returns:
@@ -89,19 +96,77 @@ async def replace_empty_action_urls(new_url: URL, html: Text) -> Text:
     if not new_url:
         _LOGGER.debug("No new_url specified; not modifying")
         return html
+    soup: BeautifulSoup = BeautifulSoup(html, "html.parser")
+    forms = [form for form in soup.find_all("form") if not str(form.get("action", "")).strip()]
+    templates = soup.find_all("script", type="text/html")
+    for template in templates:
+        for content in template.contents:
+            content.replace_with(await replace_empty_action_urls(new_url, str(content)))
+    if not forms and not templates:
+        return html
+    for form in forms:
+        form["action"] = str(new_url)
+    return str(soup)
 
-    return await find_urls_bs4(
-        partial(
-            replace_empty_url,
-            new_url=new_url,
-        ),
-        search={"form": "action"},
-        exceptions={},
-        html=html,
-    )
+
+class _FormFinder(HTMLParser):
+    """Find the form tags in html, and the html templates held in script elements."""
+
+    def __init__(self, html: Text) -> None:
+        """Parse the html.
+
+        Args:
+            html (Text): Text to search
+        """
+        super().__init__(convert_charrefs=False)
+        self.forms: List[Tuple[int, int]] = []
+        self.templates: List[Tuple[int, int]] = []
+        self._template: Optional[int] = None
+        self._lines = [0, *(match.end() for match in re.finditer("\n", html))]
+        self.feed(html)
+        self.close()
+
+    def _position(self) -> int:
+        line, column = self.getpos()
+        return self._lines[line - 1] + column
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        """Note where a form tag or template starts."""
+        start = self._position()
+        end = start + len(self.get_starttag_text() or "")
+        if tag == "form":
+            self.forms.append((start, end))
+        elif tag == "script" and (dict(attrs).get("type") or "").strip().lower() == "text/html":
+            self._template = end
+
+    def handle_endtag(self, tag: str) -> None:
+        """Note where a template ends."""
+        if tag == "script" and self._template is not None:
+            self.templates.append((self._template, self._position()))
+            self._template = None
 
 
-async def prepend_relative_urls(base_url: URL, html: Text) -> Text:
+def edit_form_tags(html: Text, edit: Callable[[Text], Text]) -> Text:
+    """Edit the opening tag of each form, leaving everything else exactly as it is.
+
+    Text that only looks like a form, such as a string in JavaScript, is left alone.
+
+    Args:
+        html (Text): Text to edit
+        edit (Callable[[Text], Text]): Function that takes a form tag and returns its replacement
+
+    Returns:
+        Text: Edited text
+    """
+    found = _FormFinder(html)
+    edits = [(span, edit) for span in found.forms]
+    edits += [(span, partial(edit_form_tags, edit=edit)) for span in found.templates]
+    for (start, end), function in sorted(edits, key=lambda item: item[0], reverse=True):
+        html = html[:start] + function(html[start:end]) + html[end:]
+    return html
+
+
+async def prepend_relative_urls(base_url: URL, html: Text, skip_empty: bool = False) -> Text:
     """Prepend relative urls with url host.
 
     This is intended to be used for to place the proxy_url in front of relative urls in src="/
@@ -109,6 +174,7 @@ async def prepend_relative_urls(base_url: URL, html: Text) -> Text:
     Args:
         base_url (URL): Base URL to prepend
         html (Text): Text to replace
+        skip_empty (bool): Whether to leave empty urls, which mean the page itself. Defaults to False.
 
     Returns:
         Text: Replaced text
@@ -116,7 +182,11 @@ async def prepend_relative_urls(base_url: URL, html: Text) -> Text:
     if not base_url:
         _LOGGER.debug("No base_url specified")
         return html
-    return await find_urls_bs4(partial(prepend_url, base_url), search={}, exceptions={}, html=html)
+
+    def prepend(url: URL) -> URL:
+        return url if skip_empty and not str(url) else prepend_url(base_url, url)
+
+    return await find_urls_bs4(prepend, search={}, exceptions={}, html=html)
 
 
 async def find_regex_urls(
@@ -151,7 +221,7 @@ async def find_regex_urls(
         _LOGGER.debug("Found %s patterns for %s", len(s), name)
         for url_string in s:
             new_url: URL = await run_func(modifier, name="", url=URL(url_string))
-            _LOGGER.debug("Replacing %s -> %s", url_string, str(new_url))
+            _LOGGER.debug("Replacing %s -> %s", redact_url(url_string), redact_url(new_url))
             html = re.sub(re.escape(url_string), str(new_url), html, count=0, flags=re.IGNORECASE)
     return html
 
@@ -221,8 +291,8 @@ async def find_urls_bs4(
                     if str(old_value) != str(html_tag[attribute]):
                         _LOGGER.debug(
                             "Modified url for style:background-image %s -> %s",
-                            url,
-                            html_tag[attribute],
+                            redact_url(url),
+                            redact_url(html_tag[attribute]),
                         )
             else:
                 url = (
@@ -242,7 +312,7 @@ async def find_urls_bs4(
                             "Modified url for %s:%s %s -> %s",
                             tag,
                             attribute,
-                            url,
-                            html_tag[attribute],
+                            redact_url(url),
+                            redact_url(html_tag[attribute]),
                         )
     return str(soup)

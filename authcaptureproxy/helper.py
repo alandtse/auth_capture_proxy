@@ -9,7 +9,6 @@ import json
 import logging
 import re
 from asyncio import iscoroutinefunction
-from http.cookies import SimpleCookie
 from typing import Any, Callable, Dict, List, Mapping, Text, Union
 
 import httpx
@@ -18,6 +17,53 @@ from multidict import MultiDict, MultiDictProxy
 from yarl import URL
 
 _LOGGER = logging.getLogger(__name__)
+
+
+_URL_HEADERS = {"referer", "location", "content-location", "refresh", "link"}
+_SECRET_HEADER = re.compile(
+    r"cookie|auth|token|secret|session|key|csrf|xsrf|aamation", re.IGNORECASE
+)
+
+
+def redact_url(url: Any) -> str:
+    """Return a url for logging, with its credentials, query values and fragment hidden.
+
+    Args:
+        url (Any): The url, as a string or anything whose str() is a url.
+    """
+    result = re.sub(r"^([a-z][a-z0-9+.-]*://)[^/?#@]*@", r"\1***@", str(url), flags=re.IGNORECASE)
+    result = re.sub(r"#.+", "#***", result, flags=re.DOTALL)
+    return re.sub(
+        r"(?<=[?&])([^=&#]*)(=?)[^&#]*",
+        lambda match: f"{match[1]}=***" if match[2] else "***" if match[1] else "",
+        result,
+    )
+
+
+def redact_names(data: Mapping[str, Any]) -> List[str]:
+    """Return the field names of submitted data for logging.
+
+    A body sent with the wrong type can end up as a field name, so unusual ones are hidden.
+
+    Args:
+        data (Mapping[str, Any]): The submitted data.
+    """
+    return [name if re.fullmatch(r"[\w.:\[\]-]{1,64}", str(name)) else "***" for name in data]
+
+
+def redact_headers(headers: Mapping[str, Any]) -> Dict[str, Any]:
+    """Return headers for logging, with credentials hidden.
+
+    Args:
+        headers (Mapping[str, Any]): The request or response headers.
+    """
+    result: Dict[str, Any] = {}
+    for name, value in headers.items():
+        if name.lower() in _URL_HEADERS or name.lower().endswith(("url", "uri")):
+            result[name] = redact_url(value)
+        else:
+            result[name] = "***" if _SECRET_HEADER.search(name) else value
+    return result
 
 
 def print_resp(resp: Union[httpx.Response, ClientResponse]) -> None:
@@ -33,27 +79,20 @@ def print_resp(resp: Union[httpx.Response, ClientResponse]) -> None:
         return print_resp_aiohttp(resp)
     if resp.history:
         for item in resp.history:
-            _LOGGER.debug("%s: redirected from\n%s", item.request.method, item.url)
+            _LOGGER.debug("%s: redirected from\n%s", item.request.method, redact_url(item.url))
     url = resp.request.url
     method = resp.request.method
     status = resp.status_code
     reason = resp.reason_phrase
-    headers: Dict[str, Any] = dict(resp.request.headers)
-    cookies = {}
-    if headers.get("cookie"):
-        cookie: SimpleCookie = SimpleCookie()
-        cookie.load(headers["cookie"])
-        for key, morsel in cookie.items():
-            cookies[key] = morsel.value
-        headers["cookie"] = cookies
+    headers = redact_headers(resp.request.headers)
     _LOGGER.debug(
         "%s: \n%s with\n%s\nreturned %s:%s with response %s",
         method,
-        url,
+        redact_url(url),
         json.dumps(headers),
         status,
         reason,
-        resp.headers,
+        redact_headers(resp.headers),
     )
 
 
@@ -68,27 +107,20 @@ def print_resp_aiohttp(resp: ClientResponse) -> None:
     """
     if resp.history:
         for item in resp.history:
-            _LOGGER.debug("%s: redirected from\n%s", item.method, item.url)
+            _LOGGER.debug("%s: redirected from\n%s", item.method, redact_url(item.url))
     url = resp.request_info.url
     method = resp.request_info.method
     status = resp.status
     reason = resp.reason
-    headers: Dict[str, Any] = dict(resp.request_info.headers)
-    cookies = {}
-    if headers.get("Cookie"):
-        cookie: SimpleCookie = SimpleCookie()
-        cookie.load(headers["Cookie"])
-        for key, morsel in cookie.items():
-            cookies[key] = morsel.value
-        headers["Cookie"] = cookies
+    headers = redact_headers(resp.request_info.headers)
     _LOGGER.debug(
         "%s: \n%s with\n%s\nreturned %s:%s with response %s",
         method,
-        url,
+        redact_url(url),
         json.dumps(headers),
         status,
         reason,
-        resp.headers,
+        redact_headers(resp.headers),
     )
 
 
@@ -271,13 +303,10 @@ def convert_multidict_to_dict(
     """
     result: dict = {}
     for k, v in multidict.items():
-        old_value = result.get(k)
-        if old_value and not flat:
-            list_value = []
-            if not isinstance(old_value, list):
-                list_value.append(old_value)
-            list_value.append(v)
-            result[k] = list_value
+        if k in result and not flat:
+            if not isinstance(result[k], list):
+                result[k] = [result[k]]
+            result[k].append(v)
         else:
             result[k] = v
     return result

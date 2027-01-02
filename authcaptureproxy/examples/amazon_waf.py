@@ -18,6 +18,7 @@ import re
 
 from yarl import URL
 
+from authcaptureproxy.helper import redact_url
 from authcaptureproxy.interceptor import BaseInterceptor, InterceptContext
 
 _LOGGER = logging.getLogger(__name__)
@@ -76,7 +77,7 @@ class AmazonWAFInterceptor(BaseInterceptor):
         _LOGGER.debug(
             "Multi-host AJAX proxy: %s -> %s",
             _req_path,
-            site,
+            redact_url(site),
         )
         ctx.site = site
 
@@ -96,17 +97,17 @@ class AmazonWAFInterceptor(BaseInterceptor):
         if data.get("password") and _login is not None and "/ap/signin" in ctx.site:
             _LOGGER.debug(
                 "Signin POST: password present (not appending TOTP), site: %s",
-                ctx.site,
+                redact_url(ctx.site),
             )
 
         # CVF verify POST: validate aamation token, inject OTP
         if _login is not None and "/ap/cvf/verify" in ctx.site:
             _aam_token = data.get("cvf_aamation_response_token", "")
             _LOGGER.debug(
-                "CVF verify POST: aamation_token='%.40s', "
+                "CVF verify POST: aamation_token=%s characters, "
                 "error_code='%s', captcha_action='%s', "
                 "clientSideContext=%s",
-                _aam_token,
+                len(_aam_token),
                 data.get("cvf_aamation_error_code", ""),
                 data.get("cvf_captcha_captcha_action", ""),
                 "present" if data.get("clientSideContext") else "absent",
@@ -151,7 +152,7 @@ class AmazonWAFInterceptor(BaseInterceptor):
         ):
             _LOGGER.debug(
                 "CVF page detected at %s - browser aamation challenge",
-                resp.url,
+                redact_url(resp.url),
             )
 
     async def on_ajax_html(self, ctx: InterceptContext) -> None:
@@ -459,6 +460,6 @@ class AmazonWAFInterceptor(BaseInterceptor):
             text = text[:_script_pos] + _submit_blocker_js + _ajax_proxy_js + text[_script_pos:]
             _LOGGER.debug(
                 "Injected submit blocker + AJAX proxy into CVF page (%s)",
-                ctx.response.url,
+                redact_url(ctx.response.url),
             )
             ctx.text = text

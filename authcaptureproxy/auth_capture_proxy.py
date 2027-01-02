@@ -4,19 +4,21 @@
 import asyncio
 import logging
 import re
+from email import message_from_string
+from email.message import Message
 from functools import partial
 from html import escape, unescape
-from json import JSONDecodeError
 from ssl import SSLContext
-from typing import Any, Callable, Dict, List, Optional, Set, Text, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Set, Text, Union
 
 import httpx
-from aiohttp import MultipartReader, MultipartWriter, hdrs, web
-from multidict import CIMultiDict
+from aiohttp import hdrs, web
+from multidict import CIMultiDict, MultiDict
 from yarl import URL
 
 from authcaptureproxy.const import SKIP_AUTO_HEADERS
 from authcaptureproxy.examples.modifiers import (
+    edit_form_tags,
     prepend_relative_urls,
     replace_empty_action_urls,
     replace_matching_urls,
@@ -26,6 +28,9 @@ from authcaptureproxy.helper import (
     get_content_type,
     get_nested_dict_keys,
     print_resp,
+    redact_headers,
+    redact_names,
+    redact_url,
     run_func,
     swap_url,
 )
@@ -33,6 +38,48 @@ from authcaptureproxy.interceptor import BaseInterceptor, InterceptContext
 from authcaptureproxy.stackoverflow import get_open_port
 
 _LOGGER = logging.getLogger(__name__)
+
+# httpx client methods; anything else has to go through httpx.AsyncClient.request()
+_CLIENT_METHODS = {"get", "options", "head", "post", "put", "patch", "delete"}
+# ...and of those, the ones that accept a request body
+_BODY_METHODS = {"post", "put", "patch"}
+
+# Response headers that act on the whole origin. They are meant for the site, and would
+# otherwise be applied to whatever shares the proxy's origin (e.g., Home Assistant).
+_ORIGIN_HEADERS = {
+    "set-cookie",
+    "strict-transport-security",
+    "clear-site-data",
+    "alt-svc",
+}
+
+
+def _parse_multipart_fields(content_type: str, body: bytes) -> Dict[Text, Any]:
+    """Return the plain (non-file) fields of a multipart/form-data body.
+
+    Args:
+        content_type (str): The Content-Type header, including the boundary.
+        body (bytes): The request body.
+
+    Returns:
+        Dict[Text, Any]: Field values by name, with a list for repeated names.
+    """
+    fields: MultiDict = MultiDict()
+    header = Message()
+    header["Content-Type"] = content_type
+    boundary = header.get_boundary()
+    if not boundary:
+        return {}
+    delimiter = b"\r\n--" + boundary.encode("utf-8", errors="surrogateescape")
+    for part in (b"\r\n" + body).split(delimiter)[1:]:
+        if part.startswith(b"--"):
+            break  # closing delimiter
+        part_headers, _, value = part.partition(b"\r\n\r\n")
+        parsed = message_from_string(part_headers.decode("utf-8", errors="replace").strip())
+        name = parsed.get_param("name", header="content-disposition")
+        if isinstance(name, str) and parsed.get_filename() is None:
+            fields.add(name, value.decode("utf-8", errors="replace"))
+    return convert_multidict_to_dict(fields)
 
 
 class AuthCaptureProxy:
@@ -82,6 +129,7 @@ class AuthCaptureProxy:
         }
         self._old_tests: Dict[Text, Callable] = {}
         self._old_modifiers: Dict[Text, Union[Callable, Dict[Text, Callable]]] = {}
+        self._default_modifiers: Dict[Text, Callable] = {}
         self._active = False
         self._all_handler_active = True
         self.headers: Dict[Text, Text] = {}
@@ -209,47 +257,60 @@ class AuthCaptureProxy:
             self.old_tests = self.tests.copy()
             _LOGGER.debug("Refreshed %s tests: %s", len(self.tests), list(self.tests.keys()))
 
-    def refresh_modifiers(self, site: Optional[URL] = None) -> None:
+    def refresh_modifiers(self, site: Optional[URL] = None, page: Optional[str] = None) -> None:
         """Refresh modifiers.
 
         Because modifiers may use partials, they will freeze their parameters which is a problem with self.access() if the port hasn't been assigned.
 
         Args:
             site (Optional[URL], optional): The current site. Defaults to None.
+            page (Optional[str], optional): Path and query of the page within the proxy. Defaults to the one for site.
         """
-        DEFAULT_MODIFIERS = {  # noqa: N806
-            "prepend_relative_urls": partial(prepend_relative_urls, self.access_url()),
+        # These depend on the current page and host, so rebuild them for every page.
+        defaults: Dict[Text, Callable] = {
+            "prepend_relative_urls": partial(
+                prepend_relative_urls, self.access_url(), skip_empty=True
+            ),
             "change_host_to_proxy": partial(
                 replace_matching_urls,
                 self._host_url.with_query({}).with_path("/"),
                 self.access_url(),
             ),
         }
-        if self._modifiers != self._old_modifiers:
-            if self.modifiers.get("text/html") is None:
-                self.modifiers["text/html"] = DEFAULT_MODIFIERS  # type: ignore
-            elif self.modifiers.get("text/html") and isinstance(self.modifiers["text/html"], dict):
-                self.modifiers["text/html"].update(DEFAULT_MODIFIERS)
-            if site and isinstance(self.modifiers["text/html"], dict):
-                self.modifiers["text/html"].update(
-                    {
-                        "change_empty_to_proxy": partial(
-                            replace_empty_action_urls,
-                            swap_url(
-                                old_url=self._host_url.with_query({}),
-                                new_url=self.access_url().with_query({}),
-                                url=site,
-                            ),
-                        ),
-                    }
-                )
+        if site:
+            defaults["change_empty_to_proxy"] = partial(
+                replace_empty_action_urls, URL(page or self._proxied_path(site), encoded=True)
+            )
+        pending = self._modifiers != self._old_modifiers
+        html_modifiers = self.modifiers.get("text/html")
+        if html_modifiers is None:
+            self.modifiers["text/html"] = defaults.copy()
+        elif html_modifiers and isinstance(html_modifiers, dict):
+            for name, modifier in defaults.items():
+                # Once they are in place, don't undo a replacement made by the user
+                if (
+                    pending
+                    or name not in html_modifiers
+                    or html_modifiers[name] is self._default_modifiers.get(name)
+                ):
+                    html_modifiers[name] = modifier
+        self._default_modifiers = defaults
+        if pending:
             self._old_modifiers = self.modifiers.copy()
             refreshed_modifers = get_nested_dict_keys(self.modifiers)
             _LOGGER.debug("Refreshed %s modifiers: %s", len(refreshed_modifers), refreshed_modifers)
 
+    def _proxied_path(self, url: URL) -> str:
+        """Return the path and query within the proxy for a page on the site.
+
+        Args:
+            url (URL): The page's url on the site.
+        """
+        return self.access_url().raw_path.rstrip("/") + url.raw_path_qs
+
     @staticmethod
     def _filter_ajax_headers(resp: httpx.Response) -> dict:
-        """Filter headers for AJAX responses, removing hop-by-hop and CSP headers."""
+        """Filter headers for AJAX responses, removing hop-by-hop, CSP and origin-wide headers."""
         _skip_headers = {
             "content-type",
             "content-length",
@@ -259,7 +320,7 @@ class AuthCaptureProxy:
             "x-connection-hash",
             "content-security-policy",
             "content-security-policy-report-only",
-        }
+        } | _ORIGIN_HEADERS
         filtered = {}
         for k, v in resp.headers.items():
             if k.lower() not in _skip_headers:
@@ -294,8 +355,9 @@ class AuthCaptureProxy:
             if "x-connection-hash" in kwargs["headers"]:
                 del kwargs["headers"]["x-connection-hash"]
 
-            while hdrs.SET_COOKIE in kwargs["headers"]:
-                del kwargs["headers"][hdrs.SET_COOKIE]
+            for header in _ORIGIN_HEADERS:
+                while header in kwargs["headers"]:
+                    del kwargs["headers"][header]
 
             # cache control
 
@@ -338,60 +400,13 @@ class AuthCaptureProxy:
         else:
             host_url = self._host_url
 
-        async def _process_multipart(reader: MultipartReader, writer: MultipartWriter) -> None:
-            """Process multipart.
-
-            Args:
-                reader (MultipartReader): Response multipart to process.
-                writer (MultipartWriter): Multipart to write out.
-            """
-            while True:
-                part = await reader.next()  # noqa: B305
-                # https://github.com/PyCQA/flake8-bugbear/issues/59
-                if part is None:
-                    break
-                if isinstance(part, MultipartReader):
-                    await _process_multipart(part, writer)
-                elif hdrs.CONTENT_TYPE in part.headers:
-                    content_type = part.headers.get(hdrs.CONTENT_TYPE, "")
-                    mime_type = content_type.split(";", 1)[0].strip()
-                    if mime_type == "application/json":
-                        try:
-                            part_data: Optional[
-                                Union[Text, Dict[Text, Any], List[Tuple[Text, Text]], bytes]
-                            ] = await part.json()
-                            writer.append_json(part_data)
-                        except (JSONDecodeError, ValueError, TypeError):
-                            # Best-effort fallback: text, then bytes
-                            try:
-                                part_text = await part.text()
-                                writer.append(part_text)
-                            except ValueError:
-                                part_data = await part.read()
-                                writer.append(part_data)
-                    elif mime_type.startswith("text"):
-                        part_data = await part.text()
-                        writer.append(part_data)
-                    elif mime_type == "application/x-www-form-urlencoded":
-                        part_data = await part.form()
-                        writer.append_form(part_data)
-                    else:
-                        part_data = await part.read()
-                        writer.append(part_data)
-                else:
-                    part_data = await part.read()
-                    if part.name:
-                        self.data.update({part.name: part_data})
-                    elif part.filename:
-                        part_data = await part.read()
-                        self.data.update({part.filename: part_data})
-                    writer.append(part_data)
-
         if not self.all_handler_active:
             _LOGGER.debug("%s all_handler is disabled; returning 404.", self)
             raise web.HTTPNotFound()
         method = request.method.lower()
-        _LOGGER.debug("Received %s: %s for %s", method, str(request.url), host_url)
+        _LOGGER.debug(
+            "Received %s: %s for %s", method, redact_url(request.url), redact_url(host_url)
+        )
         resp: Optional[httpx.Response] = None
         # Create interceptor context for the request pipeline
         ctx = InterceptContext(
@@ -437,39 +452,37 @@ class AuthCaptureProxy:
                 )
         self.query.update(request.query)
         data: Optional[Dict] = None
-        raw_body: Optional[bytes] = None
-        mpwriter = None
-        if request.content_type == "multipart/form-data":
-            mpwriter = MultipartWriter()
-            await _process_multipart(await request.multipart(), mpwriter)
-        elif (
-            request.has_body
-            and request.content_type
-            and "x-www-form-urlencoded" not in request.content_type
-            and "json" not in request.content_type
-        ):
-            # Raw body (text/plain, binary, etc.) - forward as-is.
-            raw_body = await request.read()
+        # Anything that isn't a plain form is forwarded exactly as the browser sent it.
+        content: Optional[bytes] = None
+        json_data = None
+        is_json = request.content_type == "application/json" or request.content_type.endswith(
+            "+json"
+        )
+        if request.body_exists and "x-www-form-urlencoded" not in request.content_type:
+            content = await request.read()
             _LOGGER.debug(
-                "Read raw body (%s bytes, type=%s) for %s",
-                len(raw_body) if raw_body else 0,
+                "Read body (%s bytes, type=%s) for %s",
+                len(content),
                 request.content_type,
-                site,
+                redact_url(site),
             )
+            if is_json:
+                try:
+                    json_data = await request.json()
+                except (ValueError, LookupError):  # not JSON, or not in the charset it names
+                    json_data = None
+            elif request.content_type == "multipart/form-data":
+                fields = _parse_multipart_fields(request.headers[hdrs.CONTENT_TYPE], content)
+                self.data.update(fields)
+                _LOGGER.debug("Storing multipart fields %s", redact_names(fields))
         else:
             data = convert_multidict_to_dict(await request.post())
-        json_data = None
-        # Only attempt JSON decoding for JSON requests; avoid raising for form posts.
-        if request.has_body and (
-            request.content_type == "application/json" or request.content_type.endswith("+json")
-        ):
-            try:
-                json_data = await request.json()
-            except (JSONDecodeError, ValueError):
-                json_data = None
+            if not data and request.body_exists:
+                # aiohttp only parses forms for some methods
+                content = await request.read() or None
         if data:
             self.data.update(data)
-            _LOGGER.debug("Storing data %s", data)
+            _LOGGER.debug("Storing data fields %s", redact_names(data))
             # Run on_request_data interceptors (can modify data before HTTP request)
             ctx.site = site
             ctx.data = data
@@ -479,9 +492,9 @@ class AuthCaptureProxy:
                 if ctx.short_circuit is not None:
                     return ctx.short_circuit
             data = ctx.data
-        elif json_data:
+        elif isinstance(json_data, dict):
             self.data.update(json_data)
-            _LOGGER.debug("Storing json %s", json_data)
+            _LOGGER.debug("Storing json fields %s", redact_names(json_data))
         if URL(str(request.url)).path == re.sub(
             r"/+", "/", self._proxy_url.with_path(f"{self._proxy_url.path}/stop").path
         ):
@@ -513,7 +526,7 @@ class AuthCaptureProxy:
                     self.init_query = self.query.copy()
                     _LOGGER.debug(
                         "Starting auth capture proxy for %s",
-                        host_url,
+                        redact_url(host_url),
                     )
             headers = await self.modify_headers(URL(site), request)
             skip_auto_headers: List[str] = headers.get(SKIP_AUTO_HEADERS, [])
@@ -525,43 +538,32 @@ class AuthCaptureProxy:
             _LOGGER.debug(
                 "Attempting %s to %s\nheaders: %s \ncookies: %s",
                 method,
-                site,
-                req_headers,
-                self.session.cookies.jar,
+                redact_url(site),
+                redact_headers(req_headers),
+                [cookie.name for cookie in self.session.cookies.jar],
             )
             try:
-                if mpwriter:
+                body: Dict[str, Any] = {}
+                if data:
+                    body["data"] = data
+                elif content is not None:
+                    body["content"] = content
+                    if is_json:
+                        for item in ["Host", "Origin", "User-Agent", "dnt", "Accept-Encoding"]:
+                            # remove proxy headers
+                            req_headers.pop(item, None)
+                    # modify_headers may be overridden to drop headers; the site still needs this
+                    content_type = request.headers.get(hdrs.CONTENT_TYPE, request.content_type)
+                    if not any(name.lower() == "content-type" for name in req_headers):
+                        req_headers[hdrs.CONTENT_TYPE] = content_type
+                if method in (_BODY_METHODS if body else _CLIENT_METHODS):
                     resp = await getattr(self.session, method)(
-                        site, data=mpwriter, headers=req_headers, follow_redirects=True
-                    )
-                elif data:
-                    resp = await getattr(self.session, method)(
-                        site, data=data, headers=req_headers, follow_redirects=True
-                    )
-                elif raw_body is not None:
-                    _LOGGER.debug(
-                        "Sending raw body (%s bytes, Content-Type: %s) to %s",
-                        len(raw_body),
-                        request.content_type,
-                        site,
-                    )
-                    # Preserve the original Content-Type for raw body requests
-                    if request.content_type and "Content-Type" not in req_headers:
-                        req_headers["Content-Type"] = request.content_type
-                    resp = await getattr(self.session, method)(
-                        site, content=raw_body, headers=req_headers, follow_redirects=True
-                    )
-                elif json_data:
-                    for item in ["Host", "Origin", "User-Agent", "dnt", "Accept-Encoding"]:
-                        # remove proxy headers
-                        if req_headers.get(item):
-                            req_headers.pop(item)
-                    resp = await getattr(self.session, method)(
-                        site, json=json_data, headers=req_headers, follow_redirects=True
+                        site, headers=req_headers, follow_redirects=True, **body
                     )
                 else:
-                    resp = await getattr(self.session, method)(
-                        site, headers=req_headers, follow_redirects=True
+                    # httpx only accepts a body for these methods through request()
+                    resp = await self.session.request(
+                        request.method, site, headers=req_headers, follow_redirects=True, **body
                     )
             except httpx.ConnectError as ex:
                 return await self._build_response(
@@ -572,7 +574,7 @@ class AuthCaptureProxy:
                     text=f"Error connecting to {site}; too many redirects: {ex}"
                 )
             except httpx.TimeoutException as ex:
-                _LOGGER.warning("Timeout connecting to %s: %s", site, ex)
+                _LOGGER.warning("Timeout connecting to %s: %s", redact_url(site), ex)
                 return await self._build_response(
                     text=(
                         f"Timeout connecting to {site}: {ex}. "
@@ -604,11 +606,11 @@ class AuthCaptureProxy:
                     if isinstance(result, URL):
                         _LOGGER.debug(
                             "Redirecting to callback: %s",
-                            result,
+                            redact_url(result),
                         )
                         raise web.HTTPFound(location=result)
                     elif isinstance(result, str):
-                        _LOGGER.debug("Displaying page:\n%s", result)
+                        _LOGGER.debug("Displaying page (%s characters)", len(result))
                         return await self._build_response(
                             resp, text=result, content_type="text/html"
                         )
@@ -654,6 +656,7 @@ class AuthCaptureProxy:
                 body=_ajax_body,
                 content_type=content_type,
                 headers=_ajax_headers,
+                status=resp.status_code,
             )
         # Also skip modifiers for non-HTML AJAX responses (JSON, binary, etc.)
         if _is_ajax and content_type != "text/html":
@@ -669,13 +672,25 @@ class AuthCaptureProxy:
                 body=_resp_body,
                 content_type=content_type,
                 headers=_ajax_headers_nh,
+                status=resp.status_code,
             )
-        self.refresh_modifiers(URL(str(resp.url)))
-        if self.modifiers:
+        _page_url = URL(str(resp.url))
+        # A page on another host (e.g., routed by an interceptor) keeps the address the browser
+        # asked for, since the same path within the proxy belongs to the main host.
+        self.refresh_modifiers(
+            _page_url,
+            None if _page_url.host == self._host_url.host else request.rel_url.raw_path_qs,
+        )
+        # Another page may refresh the modifiers while this one is being processed
+        modifiers = {
+            name: modifier.copy() if isinstance(modifier, dict) else modifier
+            for name, modifier in self.modifiers.items()
+        }
+        if modifiers:
             modified: bool = False
-            if content_type != "text/html" and content_type not in self.modifiers.keys():
+            if content_type != "text/html" and content_type not in modifiers.keys():
                 text: Text = ""
-            elif content_type != "text/html" and content_type in self.modifiers.keys():
+            elif content_type != "text/html" and content_type in modifiers.keys():
                 text = resp.text
             else:
                 text = resp.text
@@ -685,9 +700,8 @@ class AuthCaptureProxy:
             if text and content_type == "text/html" and resp and resp.url:
                 _resp_url = URL(str(resp.url))
 
-                def _resolve_form_action(form_match):
+                def _resolve_form_action(form_tag: str) -> str:
                     """Resolve relative action URLs only inside <form> tags."""
-                    form_tag = form_match.group(0)
                     action_m = re.search(r'(\s+action=["\'])([^"\']*?)(["\'])', form_tag)
                     if not action_m:
                         return form_tag
@@ -705,8 +719,8 @@ class AuthCaptureProxy:
                         )
                         _LOGGER.debug(
                             "Resolved relative form action '%s' -> '%s' (page: %s)",
-                            action,
-                            abs_url,
+                            redact_url(action),
+                            redact_url(abs_url),
                             _resp_url.path,
                         )
                         return (
@@ -716,12 +730,7 @@ class AuthCaptureProxy:
                         )
                     return form_tag
 
-                text = re.sub(
-                    r"<form\b[^>]*>",
-                    _resolve_form_action,
-                    text,
-                    flags=re.IGNORECASE,
-                )
+                text = edit_form_tags(text, _resolve_form_action)
             # Run on_page_html interceptors (can inject scripts before modifiers)
             if text and content_type == "text/html":
                 ctx.text = text
@@ -731,7 +740,7 @@ class AuthCaptureProxy:
                     await interceptor.on_page_html(ctx)
                 text = ctx.text if ctx.text is not None else text
             if text:
-                for name, modifier in self.modifiers.items():
+                for name, modifier in modifiers.items():
                     if isinstance(modifier, dict):
                         if name != content_type:
                             continue
@@ -754,6 +763,7 @@ class AuthCaptureProxy:
                     resp,
                     text=text,
                     content_type=content_type,
+                    status=resp.status_code,
                 )
         # pass through non parsed content
         _LOGGER.debug(
@@ -765,7 +775,9 @@ class AuthCaptureProxy:
             ),
             content_type,
         )
-        return await self._build_response(resp, body=resp.content, content_type=content_type)
+        return await self._build_response(
+            resp, body=resp.content, content_type=content_type, status=resp.status_code
+        )
 
     async def start_proxy(
         self, host: Optional[Text] = None, ssl_context: Optional[SSLContext] = None
@@ -848,7 +860,7 @@ class AuthCaptureProxy:
                 not proxy_string or proxy_string == "/" or proxy_string[-1] != "/"
             ):
                 proxy_string = f"{proxy_string}/"
-            _LOGGER.debug("Replacing %s with %s in %s", proxy_string, host_string, text)
+            _LOGGER.debug("Replacing %s with %s", proxy_string, host_string)
             return text.replace(proxy_string, host_string)
         elif host_string in text:
             if host_string[-1] == "/" and (
@@ -858,7 +870,7 @@ class AuthCaptureProxy:
             _LOGGER.debug("Replacing %s with %s", host_string, proxy_string)
             return text.replace(host_string, proxy_string)
         else:
-            _LOGGER.debug("Unable to find %s and %s in %s", host_string, proxy_string, text)
+            _LOGGER.debug("Unable to find %s and %s", host_string, proxy_string)
             return text
 
     async def modify_headers(self, site: URL, request: web.Request) -> dict:
@@ -905,7 +917,15 @@ class AuthCaptureProxy:
         # case-insensitive because HTTP/2 front-ends (e.g. Cloudflare) lowercase header
         # names, so exact-case matching would silently miss them.
         proxy_headers = {
+            # The body is sent again, with its own length
             "content-length",
+            "transfer-encoding",
+            "connection",
+            "keep-alive",
+            "proxy-connection",
+            "te",
+            "trailer",
+            "upgrade",
             "x-forwarded-for",
             "x-forwarded-host",
             "x-forwarded-port",
@@ -919,8 +939,19 @@ class AuthCaptureProxy:
             lowered = item.lower()
             if lowered in proxy_headers or lowered.startswith("cf-"):
                 result.pop(item)
+        # Only accept encodings that httpx can decode; it may lack the browser's "br" or "zstd"
+        supported = self.session.headers.get("Accept-Encoding")
+        if isinstance(supported, str):
+            known = {item.split(";")[0].strip().lower() for item in supported.split(",")}
+            for item in [name for name in result if name.lower() == "accept-encoding"]:
+                accepted = [
+                    coding.strip()
+                    for coding in str(result[item]).split(",")
+                    if coding.split(";")[0].strip().lower() in known
+                ]
+                result[item] = ", ".join(accepted) or "identity"
         result.update(self.headers if self.headers else {})
-        _LOGGER.debug("Final headers %s", result)
+        _LOGGER.debug("Final headers %s", redact_headers(result))
         return result
 
     def check_redirects(self) -> None:
@@ -959,7 +990,7 @@ class AuthCaptureProxy:
                                         regex_list,
                                     )
                                 ),
-                                str(getattr(resp, attr)),
+                                redact_url(getattr(resp, attr)),
                                 attr,
                             )
                             filtered = True
