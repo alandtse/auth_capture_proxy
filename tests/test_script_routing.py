@@ -167,6 +167,8 @@ async def run_browser(mount, interceptors, kinds):
             return httpx.Response(
                 200, text=NAVIGATION.replace("KIND", path.rsplit("/", 1)[1]), headers=HTML
             )
+        if path == "/landed/download":
+            return httpx.Response(204)  # the request is what matters; give Chrome no file to save
         types = {
             ".js": ("application/javascript", "self.postMessage && postMessage('worked', '*')"),
             ".css": ("text/css", ""),
@@ -199,7 +201,7 @@ async def run_browser(mount, interceptors, kinds):
     proxy.tests = {"never": lambda *_: None}
     proxy.interceptors = interceptors
     profile = tempfile.mkdtemp()
-    # The download check saves a real file, which must not land in the user's own folder
+    # In case Chrome saves anything, keep it out of the user's own folder and don't ask
     downloads = Path(profile, "downloads")
     settings = {"download": {"default_directory": str(downloads), "prompt_for_download": False}}
     Path(profile, "Default").mkdir()
