@@ -367,3 +367,28 @@ async def test_site_host_matches_what_the_browser_reports(host, expected):
     """Ports, IPv6 and international names use the form JavaScript's URL.host gives."""
     page, _ = await serve_page("<p>x</p>", host=host)
     assert f', {expected}, "/p/login", false);' in page
+
+
+@pytest.mark.asyncio
+async def test_page_from_a_host_the_proxy_did_not_follow_is_left_alone():
+    """Its requests belong to another host, so routing them here would misdirect them."""
+
+    def site(request):
+        if request.url.host == "login.example.com":
+            return httpx.Response(302, headers={"Location": "https://other.example.com/page"})
+        return httpx.Response(200, text="<p>other</p>", headers=HTML)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(site), follow_redirects=True
+    ) as session:
+        proxy = AuthCaptureProxy(URL("http://127.0.0.1/p"), URL(SITE + "/login"), session)
+        proxy.redirect_filters = {"url": [".*other.example.com.*"]}
+        proxy.interceptors = [ScriptRoutingInterceptor()]
+        app = web.Application()
+        app.router.add_route("*", "/{tail:.*}", proxy.all_handler)
+        async with TestClient(TestServer(app)) as client:
+            proxy._proxy_url = client.make_url("/p")
+            page = await (await client.get("/p/login", headers=NAVIGATE)).text()
+    assert proxy.host_url.host == "login.example.com"
+    assert "<p>other</p>" in page
+    assert "history.replaceState" not in page
