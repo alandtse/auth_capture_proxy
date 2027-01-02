@@ -9,6 +9,7 @@ import json
 import logging
 import sys
 import time
+from contextlib import suppress
 from functools import partial, wraps
 from typing import Any, Dict, Text
 
@@ -84,6 +85,7 @@ async def proxy_example(
     if callback:
         callback_url = URL(callback)
     proxy_obj: AuthCaptureProxy = AuthCaptureProxy(proxy_url=proxy_url, host_url=host_url)
+    stop_tasks: list[asyncio.Task[None]] = []
 
     def test_url(resp: httpx.Response, data: Dict[Text, Any], query: Dict[Text, Any]):
         """Test for a successful Amazon URL.
@@ -101,44 +103,57 @@ async def proxy_example(
         if "https://www.amazon.com/?ref_=nav_signin" in str(resp.url):
             # save any needed info from resp, data, or query
             # cookies will be in proxy.session.cookie_jar
-            asyncio.create_task(proxy_obj.stop_proxy(3))  # stop proxy in 3 seconds
+            stop_tasks.append(
+                asyncio.create_task(proxy_obj.stop_proxy(3))
+            )  # stop proxy in 3 seconds
             if callback_url:
                 return URL(callback_url)  # 302 redirect
             return f"Successfully logged in {data.get('email')} and {data.get('password')}. Please close the window.<br /><b>Post data</b><br />{json.dumps(data)}<br /><b>Query Data:</b><br />{json.dumps(query)}<br /><b>Cookies:</b></br>{json.dumps(list(proxy_obj.session.cookies.items()))}"
 
-    await proxy_obj.start_proxy()
-    # add tests and modifiers after the proxy has started so that port data is available for self.access_url()
-    # add tests. See :mod:`authcaptureproxy.examples.testers`.
-    proxy_obj.tests = {"test_url": test_url}
+    try:
+        await proxy_obj.start_proxy()
+        # add tests and modifiers after the proxy has started so that port data is available for self.access_url()
+        # add tests. See :mod:`authcaptureproxy.examples.testers`.
+        proxy_obj.tests = {"test_url": test_url}
 
-    # add modifiers like autofill to manipulate html returned to browser. See :mod:`authcaptureproxy.examples.modifiers`.
-    # this will add to any default modifiers
-    proxy_obj.modifiers.update(
-        {
-            "text/html": {
-                "autofill": partial(
-                    autofill,
-                    {
-                        "password": "CHANGEME",  # nosec B105: Example autofill placeholder.
-                    },
-                )
+        # add modifiers like autofill to manipulate html returned to browser. See :mod:`authcaptureproxy.examples.modifiers`.
+        # this will add to any default modifiers
+        proxy_obj.modifiers.update(
+            {
+                "text/html": {
+                    "autofill": partial(
+                        autofill,
+                        {
+                            "password": "CHANGEME",  # nosec B105: Example autofill placeholder.
+                        },
+                    )
+                }
             }
-        }
-    )
-    # add filter to redirect check. Filter out all urls from redirect check.
-    proxy_obj.redirect_filters = {"url": ["^.*$"]}
+        )
+        # add filter to redirect check. Filter out all urls from redirect check.
+        proxy_obj.redirect_filters = {"url": ["^.*$"]}
 
-    # connect to proxy at proxy.access_url() and sign in
-    typer.echo(
-        f"Launching browser to connect to proxy at {proxy_obj.access_url()} and sign in using logged-out account."
-    )
-    typer.launch(str(proxy_obj.access_url()))
-    typer.echo(f"Proxy will timeout and close in {datetime.timedelta(seconds=timeout)}.")
-    asyncio.create_task(proxy_obj.stop_proxy(timeout))
-    # or stop the proxy when done manually
-    while proxy_obj.active:
-        # loop until proxy done
-        await asyncio.sleep(1)
+        # connect to proxy at proxy.access_url() and sign in
+        typer.echo(
+            f"Launching browser to connect to proxy at {proxy_obj.access_url()} and sign in using logged-out account."
+        )
+        typer.launch(str(proxy_obj.access_url()))
+        typer.echo(f"Proxy will timeout and close in {datetime.timedelta(seconds=timeout)}.")
+        stop_tasks.append(asyncio.create_task(proxy_obj.stop_proxy(timeout)))
+        # or stop the proxy when done manually
+        while proxy_obj.active:
+            # loop until proxy done
+            await asyncio.sleep(1)
+    finally:
+        for task in stop_tasks:
+            if not task.done():
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+        if proxy_obj.active:
+            await proxy_obj.stop_proxy()
+        elif proxy_obj.session and not proxy_obj.session.is_closed:
+            await proxy_obj.session.aclose()
     typer.echo("Proxy completed; exiting")
     raise typer.Exit()
 
