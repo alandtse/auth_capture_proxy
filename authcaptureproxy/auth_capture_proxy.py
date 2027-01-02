@@ -214,6 +214,11 @@ class AuthCaptureProxy:
         self._old_modifiers = self._modifiers
         self._modifiers = value
 
+    @property
+    def host_url(self) -> URL:
+        """Return the url of the site being proxied."""
+        return self._host_url
+
     def access_url(self) -> URL:
         """Return access url for proxy with port."""
         return self._proxy_url.with_port(self.port) if self.port != 0 else self._proxy_url
@@ -279,7 +284,7 @@ class AuthCaptureProxy:
         }
         if site:
             defaults["change_empty_to_proxy"] = partial(
-                replace_empty_action_urls, URL(page or self._proxied_path(site), encoded=True)
+                replace_empty_action_urls, URL(page or self.proxied_path(site), encoded=True)
             )
         pending = self._modifiers != self._old_modifiers
         html_modifiers = self.modifiers.get("text/html")
@@ -300,7 +305,7 @@ class AuthCaptureProxy:
             refreshed_modifers = get_nested_dict_keys(self.modifiers)
             _LOGGER.debug("Refreshed %s modifiers: %s", len(refreshed_modifers), refreshed_modifers)
 
-    def _proxied_path(self, url: URL) -> str:
+    def proxied_path(self, url: URL) -> str:
         """Return the path and query within the proxy for a page on the site.
 
         Args:
