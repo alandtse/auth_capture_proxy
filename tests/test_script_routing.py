@@ -199,6 +199,11 @@ async def run_browser(mount, interceptors, kinds):
     proxy.tests = {"never": lambda *_: None}
     proxy.interceptors = interceptors
     profile = tempfile.mkdtemp()
+    # The download check saves a real file, which must not land in the user's own folder
+    downloads = Path(profile, "downloads")
+    settings = {"download": {"default_directory": str(downloads), "prompt_for_download": False}}
+    Path(profile, "Default").mkdir()
+    Path(profile, "Default", "Preferences").write_text(json.dumps(settings))
     browser = await asyncio.create_subprocess_exec(
         BROWSER,
         "--headless=new",
